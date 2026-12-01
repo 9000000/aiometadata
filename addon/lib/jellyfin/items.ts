@@ -7,7 +7,7 @@ import { imageTag, wideTag } from './imageTags';
 import { LRUCache } from 'lru-cache';
 import { envInt } from '../../utils/envNumber';
 import { encodeJellyfinId, jellyfinIdQueued, parseStremioId } from './ids';
-import { normaliseJellyfinId } from './idsCodec';
+import { isLiveJellyfinId, normaliseJellyfinId } from './idsCodec';
 import { rememberSeriesRatingIds } from './seriesRatingIds';
 import { EMPTY_USER_DATA } from './dto';
 import { walkRecords } from './walkRecords';
@@ -36,6 +36,14 @@ const imageCache = new LRUCache<string, ItemImages>({
   ttl: envInt('JELLYFIN_IMAGE_MEMO_TTL', 6 * 60 * 60, 60) * 1000,
 });
 
+// Apart, so that a long channel list leaves the titles' art in place.
+const liveImageCache = new LRUCache<string, ItemImages>({
+  max: envInt('JELLYFIN_LIVETV_IMAGE_CACHE_MAX', 20000, 1),
+  ttl: envInt('JELLYFIN_IMAGE_MEMO_TTL', 6 * 60 * 60, 60) * 1000,
+});
+
+const imagesOf = (itemId: string): LRUCache<string, ItemImages> => (isLiveJellyfinId(itemId) ? liveImageCache : imageCache);
+
 /**
  * Scoped by the configuration's settings: art depends on a user's providers,
  * language and keys, so two configurations that differ must not read each
@@ -58,6 +66,7 @@ const ART_SCOPE_SKIPPED = new Set([
   'jellyfinUserName',
   'jellyfinUserAvatar',
   'jellyfinUserPin',
+  'jellyfinUserLiveTv',
   'jellyfinAppPassword',
   'playbackReporting',
   'jellyfinScrobbling',
@@ -177,7 +186,8 @@ export function rememberImages(scope: string, itemId: string, images: ItemImages
   if (!images.primary && !images.backdrop && !images.logo && !images.thumb) return;
 
   const key = imageKey(scope, itemId);
-  const held = imageCache.get(key);
+  const cache = imagesOf(itemId);
+  const held = cache.get(key);
   if (held && held.primary === images.primary && held.backdrop === images.backdrop && held.logo === images.logo && held.thumb === images.thumb) return;
 
   rememberArt(images.primary);
@@ -185,7 +195,7 @@ export function rememberImages(scope: string, itemId: string, images: ItemImages
   rememberArt(images.logo);
   rememberArt(images.thumb);
 
-  imageCache.set(key, images);
+  cache.set(key, images);
 
   if (redis) queueImageWrite(imageHash(scope), imageField(itemId), JSON.stringify(images));
 }
@@ -206,7 +216,8 @@ export async function recallArt(tag: string): Promise<string | undefined> {
 
 export async function recallImages(scope: string, itemId: string): Promise<ItemImages | undefined> {
   const key = imageKey(scope, itemId);
-  const local = imageCache.get(key);
+  const cache = imagesOf(itemId);
+  const local = cache.get(key);
   if (local) return local;
 
   if (!redis) return undefined;
@@ -215,7 +226,7 @@ export async function recallImages(scope: string, itemId: string): Promise<ItemI
     const stored = await redis.hget(imageHash(scope), imageField(itemId));
     if (!stored) return undefined;
     const images = JSON.parse(stored) as ItemImages;
-    imageCache.set(key, images);
+    cache.set(key, images);
     return images;
   } catch {
     return undefined;
@@ -455,6 +466,11 @@ function rememberLength(kind: 'catalog' | 'page', key: string, value: number): v
   redis.set(at, String(value), 'EX', lengthTtl()).catch(() => undefined);
 }
 
+function forgetCatalogLength(key: string): void {
+  catalogLengths.delete(key);
+  if (redis) redis.del(catalogLengthRedisKey(key)).catch(() => undefined);
+}
+
 export async function warmCatalogLengths(userUUID: string, catalogs: CatalogRef[], extras: Record<string, string> = {}, tags: string[] = [], keepKey = ''): Promise<void> {
   if (!redis || catalogs.length === 0) return;
   await readRowGeneration(userUUID, catalogs);
@@ -573,9 +589,13 @@ export async function fetchWindow(
   let capped = false;
   let stop = false;
   let staleRun = 0;
+  // Titles found past a held length mean the list has grown since it was measured.
+  const outgrown = (): boolean => knownLength !== undefined && collected.length > 0 && alignedSkip + collected.length > knownLength;
 
   while (!stop && collected.length < offset + limit && pages < budget) {
-    if (knownLength !== undefined && skip >= knownLength) {
+    // At a held length one page more is read; past it the walk ends, unless that page found new titles.
+    const atKnownEnd = knownLength !== undefined && skip >= knownLength && !outgrown();
+    if (atKnownEnd && skip !== knownLength) {
       exhausted = true;
       break;
     }
@@ -586,7 +606,7 @@ export async function fetchWindow(
     }
 
     const wanted = offset + limit - collected.length;
-    const ahead = pageLength && !sequential
+    const ahead = pageLength && !sequential && !atKnownEnd
       ? Math.max(1, Math.min(walkConcurrency(), Math.ceil(wanted / pageLength), budget - pages))
       : 1;
     const skips: number[] = [];
@@ -667,6 +687,7 @@ export async function fetchWindow(
   const ended = exhausted && !failed;
   const reached = startIndex - offset + collected.length;
   if (ended && exact) rememberLength('catalog', lengthKey, reached);
+  else if (outgrown()) forgetCatalogLength(lengthKey);
   // A filter known only by its function, or a pick on the viewer's own state, keeps less than the source counted.
   const listLength = listLengthOf(lengthKey, pageKey, !pick && (!keep || !!keepKey) && sourceCountStands(catalog, extras, keepKey));
 
@@ -871,7 +892,7 @@ function itemTypeOf(meta: any, mediaType: string): 'Movie' | 'Series' | 'BoxSet'
   return isBoxSetMeta(meta) ? 'BoxSet' : jellyfinTypeFor(meta?.type || mediaType);
 }
 
-function ratingFields(meta: any): { OfficialRating: string | null; CustomRating?: string | null } {
+export function ratingFields(meta: any): { OfficialRating: string | null; CustomRating?: string | null } {
   const extras = meta?.app_extras;
   const rating = extras?.certification || null;
   const local = extras?.certifications ? extras.certificationLocal || rating : rating;
@@ -1257,6 +1278,14 @@ export function catalogCannotServe(catalog: { id: string; type: string }, includ
   return !serves.some((type) => wanted.has(type));
 }
 
+export function typesNarrowNothing(catalog: { id: string; type: string }, includeItemTypes: string | undefined): boolean {
+  const serves = CATALOG_SERVES[catalog.type];
+  const wanted = wantedTypes(includeItemTypes);
+  if (!serves || !wanted || EXTERNAL_CATALOG.test(catalog.id)) return false;
+  const held = catalog.id === 'tvdb.collections' ? ['BoxSet'] : serves.filter((type) => type !== 'BoxSet');
+  return held.every((type) => wanted.has(type));
+}
+
 export function filterByIncludeTypes(items: any[], includeItemTypes: string | undefined): any[] {
   if (!includeItemTypes) return items;
   const wanted = new Set(
@@ -1450,12 +1479,15 @@ export function buildEpisodes(
   serverId: string,
   season: number | null
 ): any[] {
-  const wanted = episodeVideos(meta, season);
-  const art = parentArt(meta, seriesId, serverId);
-  return wanted.map((video: any) => buildEpisode(meta, video, mediaType, seriesId, serverId, art));
+  return buildEpisodesOf(meta, episodeVideos(meta, season), mediaType, seriesId, serverId);
 }
 
-function episodeVideos(meta: any, season: number | null): any[] {
+export function buildEpisodesOf(meta: any, videos: any[], mediaType: string, seriesId: string, serverId: string): any[] {
+  const art = parentArt(meta, seriesId, serverId);
+  return videos.map((video: any) => buildEpisode(meta, video, mediaType, seriesId, serverId, art));
+}
+
+export function episodeVideos(meta: any, season: number | null): any[] {
   const videos = Array.isArray(meta?.videos) ? meta.videos : [];
   return season === null ? videos : videos.filter((v: any) => v.season === season);
 }
@@ -1505,6 +1537,21 @@ export function pageEpisodes(
   return { page, total: wanted.length };
 }
 
+export function episodeIdOf(meta: any, video: any, mediaType: string): string {
+  const parsed = parseStremioId(String(video.id ?? ''));
+  return encodeJellyfinId(
+    parsed
+      ? { k: 'episode', t: mediaType, i: parsed.base, s: parsed.season, e: parsed.episode as number }
+      : {
+          k: 'episode',
+          t: mediaType,
+          i: String(meta.id),
+          s: Number.isInteger(video.season) ? video.season : null,
+          e: Number(video.episode),
+        }
+  );
+}
+
 export function buildEpisode(
   meta: any,
   video: any,
@@ -1522,18 +1569,7 @@ export function buildEpisode(
     // one: a MAL series (mal:52991) publishes kitsu:46474:1 episodes. Identity
     // comes from that id so it rebuilds to what a stream addon was given, while
     // season and episode numbering stay with the video for display.
-    const parsed = parseStremioId(String(video.id ?? ''));
-    const id = encodeJellyfinId(
-      parsed
-        ? { k: 'episode', t: mediaType, i: parsed.base, s: parsed.season, e: parsed.episode as number }
-        : {
-            k: 'episode',
-            t: mediaType,
-            i: String(meta.id),
-            s: hasSeason ? video.season : null,
-            e: Number(video.episode),
-          }
-    );
+    const id = episodeIdOf(meta, video, mediaType);
     const parentSeasonId = hasSeason
       ? encodeJellyfinId({ k: 'season', t: mediaType, i: String(meta.id), s: video.season })
       : seriesId;

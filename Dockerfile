@@ -15,7 +15,7 @@ RUN find dist/server -type f \( -name "*.map" -o -name "*.d.ts" \) -delete && \
 FROM alpine:3.24 AS runner
 WORKDIR /app
 LABEL org.opencontainers.image.licenses="AGPL-3.0-or-later AND FSL-1.1-ALv2"
-RUN apk add --no-cache ca-certificates nodejs
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates nodejs
 COPY package*.json package-lock.json* ./
 # Install production dependencies only (frontend-only UI libs were moved to devDependencies)
 # and prune doc, test, and type definition files from production node_modules

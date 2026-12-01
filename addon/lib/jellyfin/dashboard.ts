@@ -553,6 +553,8 @@ export interface SyncRow {
   attempts: number;
   lastError: string | null;
   readError: string | null;
+  /** How a watch date change reaches this account. */
+  redates: 'all' | 'episodes' | 'titles' | null;
 }
 
 type SyncSource = { service: string; profiles: string[]; keys: Set<string>; credential: string; scoped: any };
@@ -584,6 +586,7 @@ async function trackerSync(config: any, userUUID: string): Promise<SyncRow[]> {
     const state = await database.getTrackerSync(key).catch(() => null);
     const waiting = queued.filter((row) => row.service === source.service && source.keys.has(String(row.profile ?? '')));
     const failed = [...waiting].reverse().find((row) => row.last_error);
+    const redates = await require('../trackers').redateScope(source.service, source.scoped);
     return {
       service: source.service,
       profiles: source.profiles,
@@ -595,6 +598,7 @@ async function trackerSync(config: any, userUUID: string): Promise<SyncRow[]> {
       attempts: waiting.reduce((max, row) => Math.max(max, Number(row.attempts) || 0), 0),
       lastError: failed ? String(failed.last_error) : null,
       readError: lastRead?.kind === 'readFailed' ? String(parseDetail(lastRead.detail).error ?? 'The last read failed') : null,
+      redates,
     };
   });
 }
@@ -1613,6 +1617,26 @@ export interface CalendarRow {
 
 const CALENDAR_SPAN_DAYS = 45;
 
+function calendarRowsOf(userUUID: string, items: any[]): CalendarRow[] {
+  const image = (id: unknown, type: string, tag: unknown): string | null => itemImageUrl(userUUID, id, tag, type);
+  return items
+    .filter((item) => item?.Type === 'Episode')
+    .map((item) => ({
+      id: String(item.Id),
+      seriesId: item.SeriesId ? String(item.SeriesId) : null,
+      seriesName: String(item.SeriesName ?? item.Name ?? ''),
+      name: item.Name ?? null,
+      season: Number.isFinite(item.ParentIndexNumber) ? item.ParentIndexNumber : null,
+      number: Number.isFinite(item.IndexNumber) ? item.IndexNumber : null,
+      premiereDate: item.PremiereDate ?? null,
+      played: item.UserData?.Played === true,
+      still: image(item.Id, 'Primary', item.ImageTags?.Primary),
+      thumb: image(item.ParentThumbItemId, 'Thumb', item.ParentThumbImageTag),
+      backdrop: image(item.ParentBackdropItemId, 'Backdrop', item.ParentBackdropImageTags?.[0]),
+      logo: image(item.ParentLogoItemId, 'Logo', item.ParentLogoImageTag),
+    }));
+}
+
 export async function dashboardCalendar(userUUID: string, profile: string | null, from: number, to: number): Promise<CalendarRow[] | 'pending' | null> {
   return asProfile(userUUID, profile, async (config) => {
     const dayMs = 24 * 60 * 60 * 1000;
@@ -1625,24 +1649,16 @@ export async function dashboardCalendar(userUUID: string, profile: string | null
       new Promise<'pending'>((resolve) => { timer = setTimeout(() => resolve('pending'), envInt('JELLYFIN_DASHBOARD_CALENDAR_WAIT', 15, 1) * 1000); }),
     ]).finally(() => clearTimeout(timer));
     if (items === 'pending') return items;
-    if (!items) return null;
-    const image = (id: unknown, type: string, tag: unknown): string | null => itemImageUrl(userUUID, id, tag, type);
-    return items
-      .filter((item) => item?.Type === 'Episode')
-      .map((item) => ({
-        id: String(item.Id),
-        seriesId: item.SeriesId ? String(item.SeriesId) : null,
-        seriesName: String(item.SeriesName ?? item.Name ?? ''),
-        name: item.Name ?? null,
-        season: Number.isFinite(item.ParentIndexNumber) ? item.ParentIndexNumber : null,
-        number: Number.isFinite(item.IndexNumber) ? item.IndexNumber : null,
-        premiereDate: item.PremiereDate ?? null,
-        played: item.UserData?.Played === true,
-        still: image(item.Id, 'Primary', item.ImageTags?.Primary),
-        thumb: image(item.ParentThumbItemId, 'Thumb', item.ParentThumbImageTag),
-        backdrop: image(item.ParentBackdropItemId, 'Backdrop', item.ParentBackdropImageTags?.[0]),
-        logo: image(item.ParentLogoItemId, 'Logo', item.ParentLogoImageTag),
-      }));
+    return items ? calendarRowsOf(userUUID, items) : null;
+  });
+}
+
+/** The calendar's episodes for work that can wait for the whole read. */
+export async function airingRows(userUUID: string, profile: string | null, from: number, to: number): Promise<CalendarRow[] | null> {
+  return asProfile(userUUID, profile, async (config) => {
+    const { readCalendar } = require('./index');
+    const items: any[] | null = await readCalendar(userUUID, config, from, to);
+    return items ? calendarRowsOf(userUUID, items) : null;
   });
 }
 

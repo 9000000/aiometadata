@@ -42,6 +42,14 @@ export type SkipProvider = 'publicmetadb' | 'aniskip' | 'introdb';
 /** Providers in the order they are asked; a list leaves out the ones switched off. */
 export type SkipSource = 'auto' | 'off' | SkipProvider | SkipProvider[];
 
+/** The Live TV groups picked for a user, from one playback addon. */
+export interface LiveTvPick {
+  addon: string;
+  groups: string[];
+  /** Whether nothing else can be reached, and whether the user had a rating when that was chosen. */
+  only?: { on: boolean; rated: boolean };
+}
+
 /** A user on the Jellyfin sign-in screen, made of the profile tags it picks. */
 export interface JellyfinUser {
   id: string;
@@ -60,6 +68,7 @@ export interface JellyfinUser {
   watchlistServices?: string[];
   /** Overrides the configuration's stream addon for this user. */
   streamUrl?: string;
+  liveTv?: LiveTvPick;
   /** Accounts this card holds for itself, when it isn't `trackers`. */
   accounts?: JellyfinUserAccounts;
   /** Extra names AIOStreams handoff events may address this user by. */
@@ -80,7 +89,7 @@ export interface CatalogConfig {
   genres?: string[]; // Optional genres array for catalogs that support genre filtering
   manifestData?: any; // Store original manifest data for advanced features like skip support
   // MDBList, Trakt, and AniList sorting options
-  sort?: 'rank' | 'score' | 'usort' | 'score_average' | 'released' | 'releasedigital' | 'imdbrating' | 'imdbvotes' | 'last_air_date' | 'imdbpopular' | 'tmdbpopular' | 'rogerbert' | 'rtomatoes' | 'rtaudience' | 'metacritic' | 'myanimelist' | 'letterrating' | 'lettervotes' | 'budget' | 'revenue' | 'runtime' | 'title' | 'added' | 'random' | 'default' | 'MEDIA_ID' | 'SCORE' | 'STATUS' | 'PROGRESS' | 'PROGRESS_VOLUMES' | 'REPEAT' | 'PRIORITY' | 'STARTED_ON' | 'FINISHED_ON' | 'ADDED_TIME' | 'UPDATED_TIME' | 'MEDIA_TITLE_ROMAJI' | 'MEDIA_TITLE_ENGLISH' | 'MEDIA_TITLE_NATIVE' | 'MEDIA_POPULARITY' | 'popularity' | 'percentage' | 'votes' | 'my_rating' | 'watched' | 'collected' | 'tmdb_rating' | 'rt_tomatometer' | 'rt_audience' | 'metascore' | 'tmdb_votes' | 'popularity' | 'release_date' | 'vote_average';
+  sort?: 'rank' | 'score' | 'usort' | 'score_average' | 'released' | 'releasedigital' | 'imdbrating' | 'imdbvotes' | 'last_air_date' | 'imdbpopular' | 'tmdbpopular' | 'rogerebert' | 'sort_title' | 'rtomatoes' | 'rtaudience' | 'metacritic' | 'myanimelist' | 'letterrating' | 'lettervotes' | 'budget' | 'revenue' | 'runtime' | 'title' | 'added' | 'random' | 'default' | 'MEDIA_ID' | 'SCORE' | 'STATUS' | 'PROGRESS' | 'PROGRESS_VOLUMES' | 'REPEAT' | 'PRIORITY' | 'STARTED_ON' | 'FINISHED_ON' | 'ADDED_TIME' | 'UPDATED_TIME' | 'MEDIA_TITLE_ROMAJI' | 'MEDIA_TITLE_ENGLISH' | 'MEDIA_TITLE_NATIVE' | 'MEDIA_POPULARITY' | 'popularity' | 'percentage' | 'votes' | 'my_rating' | 'watched' | 'collected' | 'tmdb_rating' | 'rt_tomatometer' | 'rt_audience' | 'metascore' | 'tmdb_votes' | 'popularity' | 'release_date' | 'vote_average';
   order?: 'asc' | 'desc';
   // Trakt sorting direction
   sortDirection?: 'asc' | 'desc';
@@ -497,6 +506,7 @@ export interface AppConfig {
   jellyfinUserAvatar?: string;
   /** The main user's PIN: 4 to 12 digits as typed, or the hash the server saved it as. */
   jellyfinUserPin?: string;
+  jellyfinUserLiveTv?: LiveTvPick;
   jellyfinUserTags?: string[];
   jellyfinUserHiddenTags?: string[];
   jellyfinUserHandoffNames?: string[];

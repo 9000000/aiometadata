@@ -1585,6 +1585,8 @@ export interface JellyfinProfileSummary {
   lastActivity: number | null;
 }
 
+export type RedateScope = 'all' | 'episodes' | 'titles';
+
 export interface JellyfinSyncRow {
   service: string;
   profiles: string[];
@@ -1596,6 +1598,8 @@ export interface JellyfinSyncRow {
   attempts: number;
   lastError: string | null;
   readError?: string | null;
+  /** How a watch date change reaches this account, where it differs by sign-in. */
+  redates?: RedateScope | null;
 }
 
 export interface JellyfinConfiguration {
@@ -1949,6 +1953,93 @@ export function useJellyfinCalendarFeedActions() {
       });
       if (!response.ok) throw new Error(`Could not turn off the calendar link (${response.status})`);
       queryClient.setQueryData(calendarFeedKey(userUUID, profile), { secret: null });
+    },
+  };
+}
+
+export type EpisodeAlertMode = 'each' | 'digest';
+
+export interface EpisodeAlertSettings {
+  mode: EpisodeAlertMode;
+  digestHour: number;
+  quietFrom: number | null;
+  quietTo: number | null;
+  timeZone: string;
+}
+
+export interface EpisodeAlertState {
+  enabled: boolean;
+  publicKey: string | null;
+  subscribed: boolean;
+  settings: EpisodeAlertSettings | null;
+  muted: Array<{ id: string; name: string }>;
+}
+
+export interface EpisodeAlertDevice {
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+}
+
+const episodeAlertsKey = (userUUID: string | null, profile: string | null, endpoint: string | null) => ['dashboard', 'jellyfin', 'episode-alerts', userUUID, profile, endpoint] as const;
+
+export function useEpisodeAlerts(userUUID: string | null, profile: string | null, endpoint: string | null, options: DashboardQueryOptions = {}) {
+  const params = new URLSearchParams();
+  if (profile !== null) params.set('profile', profile);
+  if (endpoint) params.set('endpoint', endpoint);
+  return useJellyfinQuery<EpisodeAlertState>(
+    episodeAlertsKey(userUUID, profile, endpoint),
+    `/api/dashboard/jellyfin/${encodeURIComponent(userUUID ?? '')}/episode-alerts?${params}`,
+    { ...options, enabledWhen: Boolean(userUUID), poll: false }
+  );
+}
+
+export function useEpisodeAlertActions() {
+  const getHeaders = useApiHeaders();
+  const queryClient = useQueryClient();
+  const base = (userUUID: string) => `/api/dashboard/jellyfin/${encodeURIComponent(userUUID)}/episode-alerts`;
+  const failure = async (response: Response, fallback: string) => {
+    const body = await response.json().catch(() => null);
+    return new Error(typeof body?.error === 'string' ? body.error : `${fallback} (${response.status})`);
+  };
+  const refresh = (userUUID: string, profile: string | null) =>
+    queryClient.invalidateQueries({ queryKey: ['dashboard', 'jellyfin', 'episode-alerts', userUUID, profile] });
+  return {
+    save: async (userUUID: string, profile: string | null, device: EpisodeAlertDevice, settings: Partial<EpisodeAlertSettings>, where: 'own' | 'dashboard', replaces: string | null = null): Promise<EpisodeAlertSettings> => {
+      const response = await fetch(base(userUUID), {
+        method: 'PUT',
+        headers: { ...getHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profile: profile ?? undefined, device, settings, where, replaces: replaces ?? undefined }),
+      });
+      if (!response.ok) throw await failure(response, 'Could not save the alerts');
+      const { settings: saved } = await response.json();
+      await refresh(userUUID, profile);
+      return saved;
+    },
+    remove: async (userUUID: string, profile: string | null, endpoint: string): Promise<number> => {
+      const params = new URLSearchParams({ endpoint });
+      if (profile !== null) params.set('profile', profile);
+      const response = await fetch(`${base(userUUID)}?${params}`, { method: 'DELETE', headers: getHeaders() });
+      if (!response.ok) throw await failure(response, 'Could not turn off the alerts');
+      const { others } = await response.json();
+      await refresh(userUUID, profile);
+      return Number(others) || 0;
+    },
+    test: async (userUUID: string, profile: string | null, endpoint: string): Promise<void> => {
+      const response = await fetch(`${base(userUUID)}/test`, {
+        method: 'POST',
+        headers: { ...getHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profile: profile ?? undefined, endpoint }),
+      });
+      if (!response.ok) throw await failure(response, 'Could not send a test alert');
+    },
+    mute: async (userUUID: string, profile: string | null, seriesId: string, name: string, muted: boolean): Promise<void> => {
+      const response = await fetch(`${base(userUUID)}/muted`, {
+        method: 'PUT',
+        headers: { ...getHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profile: profile ?? undefined, seriesId, name, muted }),
+      });
+      if (!response.ok) throw await failure(response, 'Could not change the muted shows');
+      await refresh(userUUID, profile);
     },
   };
 }
@@ -2381,7 +2472,7 @@ export interface TrackerInfo {
   datedHistory: boolean;
   matchable: boolean;
   wholeRatings: boolean;
-  redates: 'all' | 'episodes' | null;
+  redates: RedateScope | null;
   marks: { from: TrackerMark[]; to: TrackerMark[] };
   pace: { perSecond: number; ratingsPerHour?: number } | null;
   notes?: { watchlist?: string; redate?: string };

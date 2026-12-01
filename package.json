@@ -1,6 +1,6 @@
 {
   "name": "aio-metadata",
-  "version": "4.1.0",
+  "version": "4.2.3",
   "description": "Metadata provider for Stremio",
   "main": "dist/server/server.js",
   "scripts": {
@@ -74,6 +74,7 @@
     "serve-favicon": "^2.5.0",
     "sharp": "^0.35.5",
     "undici": "^8.12.4",
+    "web-push": "^4.0.0",
     "xml2js": "^0.6.2"
   },
   "devDependencies": {

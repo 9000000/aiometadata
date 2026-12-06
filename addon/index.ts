@@ -1165,6 +1165,9 @@ addon.post("/api/movielens/sync/:userUUID", async (req, res) => {
           nextAllowedInSeconds: result.nextAllowedInSeconds,
         });
       }
+      if (result.reason === 'in-progress') {
+        return res.status(409).json({ error: "A MovieLens sync is already running for this account." });
+      }
       return res.status(400).json({ error: `MovieLens sync could not run (${result.reason || 'unknown'}).` });
     }
     consola.info(`[MovieLens] Sync for ${userUUID}: sent ${result.sent || 0} ratings, MovieLens reports ${result.successCount || 0} new`);
@@ -6194,16 +6197,21 @@ addon.post(["/stremio/:userUUID/watch_state/push/:type/:id.json", "/stremio/:use
     return res.status(404).json({ error: "Playback reporting is not enabled" });
   }
 
-  const { configForViewer } = require('./lib/jellyfin/profiles');
+  const { configForViewer, profileForViewer } = require('./lib/jellyfin/profiles');
   const named = req.body?.viewer ?? req.query.viewer;
   const viewer = configForViewer(config, userUUID, named);
   if (!viewer) return refuseUnknownViewer(res, 'Playback', userUUID, named);
 
   try {
-    const { handlePlaybackReport } = require('./lib/playbackHandler');
+    const { handlePlaybackReport, viewerScope } = require('./lib/playbackHandler');
     const { runAsAccountOwner } = require('./lib/jellyfin/viewer');
     const { accountOwner } = require('./lib/accounts');
     const outcome = await runAsAccountOwner(accountOwner(viewer), () => handlePlaybackReport(type, id, req.body, viewer, userUUID));
+    if (outcome.accepted) {
+      const { recordPushedEvent } = require('./lib/jellyfin/pushedPlays');
+      recordPushedEvent(userUUID, profileForViewer(config, userUUID, named)?.id ?? null, viewerScope(userUUID, viewer), req.get('user-agent'), type, id, req.body)
+        .catch((error) => consola.error(`[Playback] Recording ${type}/${id} here failed: ${error.message}`));
+    }
     if (outcome.status === 204) {
       return res.status(204).end();
     }

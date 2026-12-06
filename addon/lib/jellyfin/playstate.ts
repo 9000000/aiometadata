@@ -17,7 +17,9 @@ const logger = consola.withTag('JellyfinPlaystate');
 
 const TICKS_PER_MS = 10000;
 
-const userSettings = new LRUCache<string, { percent: number | null; subtitleLanguages: string[] }>({
+type UserSettings = { percent: number | null; subtitleLanguages: string[]; audioLanguages: string[] };
+
+const userSettings = new LRUCache<string, UserSettings>({
   max: 5000,
   ttl: envInt('JELLYFIN_USER_SETTINGS_CACHE_MS', 60000, 0) || 1,
 });
@@ -38,16 +40,16 @@ export function validPlayedThreshold(value: unknown): number | null {
   return Number.isFinite(percent) && percent >= 50 && percent <= 100 ? percent : null;
 }
 
-/** The ordered subtitle languages where the client keeps a list, else its single preferred one. */
-function subtitleLanguagesOf(stored: any): string[] {
-  const list = Array.isArray(stored?.SubtitleLanguages) ? stored.SubtitleLanguages : [];
-  const named = list.filter((code: unknown): code is string => typeof code === 'string' && !!code.trim());
+/** The ordered languages where the client keeps a list, else its single preferred one. */
+function languagesOf(stored: any, list: string, single: string): string[] {
+  const listed = Array.isArray(stored?.[list]) ? stored[list] : [];
+  const named = listed.filter((code: unknown): code is string => typeof code === 'string' && !!code.trim());
   if (named.length) return named;
-  const one = stored?.SubtitleLanguagePreference;
+  const one = stored?.[single];
   return typeof one === 'string' && one.trim() ? [one] : [];
 }
 
-async function storedUserSettings(userUUID: string, profileId: string | null, known?: any): Promise<{ percent: number | null; subtitleLanguages: string[] }> {
+async function storedUserSettings(userUUID: string, profileId: string | null, known?: any): Promise<UserSettings> {
   const key = `${userUUID}:${profileId ?? ''}`;
   let held = userSettings.get(key);
   if (!held) {
@@ -57,9 +59,13 @@ async function storedUserSettings(userUUID: string, profileId: string | null, kn
       const config = known ?? (await require('../configApi').loadSharedConfig(userUUID).catch(() => null));
       const profile = profileById(config, userUUID, profileId);
       const stored = await database.getPreferences(userUUID, profile?.id ?? '', USER_CONFIGURATION_ID, '');
-      held = { percent: validPlayedThreshold(stored?.PlayedThresholdPercent), subtitleLanguages: subtitleLanguagesOf(stored) };
+      held = {
+        percent: validPlayedThreshold(stored?.PlayedThresholdPercent),
+        subtitleLanguages: languagesOf(stored, 'SubtitleLanguages', 'SubtitleLanguagePreference'),
+        audioLanguages: languagesOf(stored, 'AudioLanguages', 'AudioLanguagePreference'),
+      };
     } catch {
-      held = { percent: null, subtitleLanguages: [] };
+      held = { percent: null, subtitleLanguages: [], audioLanguages: [] };
     }
     userSettings.set(key, held);
   }
@@ -73,6 +79,10 @@ export async function storedPlayedThreshold(userUUID: string, profileId: string 
 /** The subtitle languages a profile set in its client, most wanted first. */
 export async function subtitleLanguagesFor(userUUID: string, profileId: string | null, known?: any): Promise<string[]> {
   return (await storedUserSettings(userUUID, profileId, known)).subtitleLanguages;
+}
+
+export async function audioLanguagesFor(userUUID: string, profileId: string | null, known?: any): Promise<string[]> {
+  return (await storedUserSettings(userUUID, profileId, known)).audioLanguages;
 }
 
 export async function playedThresholdFor(userUUID: string, profileId: string | null, known?: any): Promise<number> {
@@ -181,6 +191,8 @@ const positionStoredAt = new LRUCache<string, number>({ max: envInt('JELLYFIN_SE
 /** A tick that only moves the position is kept here, and stored at most every ten seconds. */
 function setPosition(key: string, value: SessionPosition, tick = false): void {
   positions.set(key, value);
+  const userUUID = key.split(':')[0];
+  sessionsMoved(userUUID);
   if (!redis) return;
   if (tick && value.at - (positionStoredAt.get(key) ?? 0) < POSITION_STORE_MS) return;
   positionStoredAt.set(key, value.at);
@@ -196,13 +208,26 @@ function setPosition(key: string, value: SessionPosition, tick = false): void {
     .zadd(own, value.at, key)
     .expire(own, liveWindowSeconds())
     .exec()
+    .then(() => sessionsStored(userUUID))
     .catch(() => undefined);
 }
 
 function deletePosition(key: string): void {
   positions.delete(key);
   positionStoredAt.delete(key);
-  if (redis) redis.multi().hdel(POSITIONS_KEY, key).zrem(POSITIONS_INDEX, key).zrem(accountIndex(key.split(':')[0]), key).exec().catch(() => undefined);
+  const userUUID = key.split(':')[0];
+  sessionsMoved(userUUID);
+  if (redis) redis.multi().hdel(POSITIONS_KEY, key).zrem(POSITIONS_INDEX, key).zrem(accountIndex(userUUID), key).exec().then(() => sessionsStored(userUUID)).catch(() => undefined);
+}
+
+/** Clients following this account's sessions here read them again; this process's own positions are current at once. */
+function sessionsMoved(userUUID: string): void {
+  require('./socket').wakeSessions(userUUID);
+}
+
+/** Other processes read a position from Redis, so they are told once it is stored. */
+function sessionsStored(userUUID: string): void {
+  require('./socket').announceSessions(userUUID);
 }
 
 export type LiveSession = { userUUID: string; profile: string; viewer: string | null; itemId: string; positionMs: number; at: number; paused: boolean; device: string | null; app: SessionPosition['app'] | null; playSession: string | null };
@@ -509,6 +534,10 @@ export function tellsTrackers(config: any, source: PlaySourceId = 'jellyfin'): b
   return PLAY_SOURCES[source].scrobbles(config) && writesTrackers(config);
 }
 
+function relaysToTrackers(config: any, source: PlaySourceId): boolean {
+  return !PLAY_SOURCES[source].reportsItself && tellsTrackers(config, source);
+}
+
 async function report(
   req: any,
   body: any,
@@ -592,7 +621,7 @@ async function settle(
   edgeAt: number | null = null,
   source: PlaySourceId = 'jellyfin'
 ): Promise<void> {
-  const tells = tellsTrackers(config, source);
+  const tells = relaysToTrackers(config, source);
   // The table is written before any tracker is told, so a read never waits on one.
   await recordPlaystate(userUUID, profile, session, event, positionMs, played, config, event === 'stop' && played === true, !tells);
   if (played === true && session.descriptor.k === 'episode') {
@@ -691,7 +720,7 @@ async function closeOpenSession(userUUID: string, config: any, profile: string, 
   }
   if (!open.paused) {
     const session = await resolveSession(userUUID, itemId);
-    if (session && tellsTrackers(config, source)) {
+    if (session && relaysToTrackers(config, source)) {
       const at = played ? (session.runtimeMs ?? open.positionMs) : open.positionMs;
       await tellTrackers(userUUID, config, session, 'stop', at, played, false).catch((error: any) =>
         logger.debug(`Closing the open session before a mark failed for ${itemId}: ${error?.message || error}`)
@@ -718,7 +747,7 @@ async function markItems(
 ): Promise<void> {
   const played = event === 'played';
   const itemId = marked.metaId ?? marked.ids[0];
-  const tells = tellsTrackers(config, source);
+  const tells = relaysToTrackers(config, source);
   const sessions = (await mapWithConcurrency(marked.ids, 8, async (id: string) => {
     const session = await resolveSession(userUUID, id, marked.meta);
     if (!session) {
@@ -1161,7 +1190,7 @@ export async function recordUserData(req: any, body: any, source: PlaySourceId =
 
   // Cleared here means cleared on the trackers too, or their copy would come
   // back through the shelf on any device reading them directly.
-  if (positionMs === 0 && tellsTrackers(config, source)) {
+  if (positionMs === 0 && relaysToTrackers(config, source)) {
     const { enqueueTrackerWrites, hasCredential } = require('../trackerOutbox');
     const services = (['simkl', 'mdblist', 'publicmetadb'] as const).filter((service) => hasCredential(config, service));
     await enqueueTrackerWrites(userUUID, config, services.map((service) => ({

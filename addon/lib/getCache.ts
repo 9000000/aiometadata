@@ -83,8 +83,8 @@ function META_TTL() { return parseInt(process.env.META_TTL || String(7 * 24 * 60
 function CATALOG_TTL() { return parseInt(process.env.CATALOG_TTL || String(1 * 24 * 60 * 60), 10); }
 const JIKAN_API_TTL = 30 * 24 * 60 * 60;
 const STATIC_CATALOG_TTL = 30 * 24 * 60 * 60;
-const TVDB_API_TTL = 12 * 60 * 60;
-const TVMAZE_API_TTL = 12 * 60 * 60;
+function TVDB_API_TTL() { return parsePositiveIntEnv(process.env.TVDB_API_CACHE_TTL, 12 * 60 * 60, 60); }
+function TVMAZE_API_TTL() { return parsePositiveIntEnv(process.env.TVMAZE_API_CACHE_TTL, 12 * 60 * 60, 60); }
 const MDBLIST_GENRES_TTL = 30 * 24 * 60 * 60;
 const STREMTHRU_GENRES_TTL = 7 * 24 * 60 * 60;
 const LUMIERE_GENRES_TTL = 30 * 24 * 60 * 60;
@@ -2961,7 +2961,7 @@ function cacheWrapTvdbApi(key: string, method: () => Promise<any>, options: any 
     return classifyResult(result, error, keyForClassify);
   };
 
-  return cacheWrapGlobal(fullKey, method, TVDB_API_TTL, {
+  return cacheWrapGlobal(fullKey, method, TVDB_API_TTL(), {
     enableErrorCaching: true,
     resultClassifier: tvdbResultClassifier,
     ...options,
@@ -2989,7 +2989,7 @@ function cacheWrapTvmazeApi(key: string, method: () => Promise<any>, options: an
     return classifyResult(result, error, effectiveKey);
   };
 
-  return cacheWrapGlobal(keyForClassify, method, TVMAZE_API_TTL, {
+  return cacheWrapGlobal(keyForClassify, method, TVMAZE_API_TTL(), {
     enableErrorCaching: true,
     resultClassifier: tvmazeResultClassifier,
     ...options,

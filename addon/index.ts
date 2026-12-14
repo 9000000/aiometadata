@@ -681,35 +681,38 @@ const respond = function (req, res, data, opts?) {
 
   applyImageCachePrefix(payload);
 
-  if (payload && typeof payload === 'object') {
-    const cloneForReleaseStrip = (meta) => {
-      if (!meta || typeof meta !== 'object') return meta;
-      const hasField = Object.prototype.hasOwnProperty.call(meta, '_releaseAvailability');
-      const hasDates = Boolean(meta.app_extras && Object.prototype.hasOwnProperty.call(meta.app_extras, 'releaseDates'));
-      if (!hasField && !hasDates) return meta;
-      return {
-        ...meta,
-        ...(hasDates ? { app_extras: { ...meta.app_extras } } : {}),
+  // Jellyfin's own reads stay in the process and date films by their home release.
+  if (req.params?.forJellyfin !== '1') {
+    if (payload && typeof payload === 'object') {
+      const cloneForReleaseStrip = (meta) => {
+        if (!meta || typeof meta !== 'object') return meta;
+        const hasField = Object.prototype.hasOwnProperty.call(meta, '_releaseAvailability');
+        const hasDates = Boolean(meta.app_extras && Object.prototype.hasOwnProperty.call(meta.app_extras, 'releaseDates'));
+        if (!hasField && !hasDates) return meta;
+        return {
+          ...meta,
+          ...(hasDates ? { app_extras: { ...meta.app_extras } } : {}),
+        };
       };
-    };
-    if (payload.meta) {
-      const nextMeta = cloneForReleaseStrip(payload.meta);
-      if (nextMeta !== payload.meta) payload.meta = nextMeta;
-    }
-    if (Array.isArray(payload.metas)) {
-      let nextMetas = null;
-      for (let i = 0; i < payload.metas.length; i++) {
-        const nextMeta = cloneForReleaseStrip(payload.metas[i]);
-        if (nextMeta !== payload.metas[i]) {
-          if (!nextMetas) nextMetas = payload.metas.slice();
-          nextMetas[i] = nextMeta;
-        }
+      if (payload.meta) {
+        const nextMeta = cloneForReleaseStrip(payload.meta);
+        if (nextMeta !== payload.meta) payload.meta = nextMeta;
       }
-      if (nextMetas) payload.metas = nextMetas;
+      if (Array.isArray(payload.metas)) {
+        let nextMetas = null;
+        for (let i = 0; i < payload.metas.length; i++) {
+          const nextMeta = cloneForReleaseStrip(payload.metas[i]);
+          if (nextMeta !== payload.metas[i]) {
+            if (!nextMetas) nextMetas = payload.metas.slice();
+            nextMetas[i] = nextMeta;
+          }
+        }
+        if (nextMetas) payload.metas = nextMetas;
+      }
     }
-  }
 
-  stripReleaseAvailabilityForResponse(payload);
+    stripReleaseAvailabilityForResponse(payload);
+  }
   res.send(payload);
 };
 

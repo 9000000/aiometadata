@@ -2,7 +2,7 @@
 // Copyright (C) 2026 cedya77 and AIOMetadata contributors, see NOTICE
 import { LRUCache } from 'lru-cache';
 import { envInt } from '../../utils/envNumber';
-import { parseStremioId } from './idsCodec';
+import { isLiveJellyfinId, parseStremioId } from './idsCodec';
 import { decodeJellyfinId, stremioIdFor } from './ids';
 import { liveSessions, liveSessionsFor, tellsTrackers, type LiveSession } from './playstate';
 import { syncStatus } from './playstateSync';
@@ -192,6 +192,11 @@ function historyProfiles(config: any, userUUID: string): Array<{ key: string; na
   return out;
 }
 
+/** The histories a dashboard view reads: the one picked, or every current person's, never one left by someone removed. */
+function historyScope(config: any, userUUID: string, history: string | null): string | string[] {
+  return history ?? historyProfiles(config, userUUID).map((p) => p.key);
+}
+
 export function historyKeyOf(config: any, userUUID: string, profile: string | null): string | null {
   if (profile === null) return null;
   const found = listProfiles(config, userUUID).find((p) => (p.id ?? '') === profile);
@@ -248,7 +253,8 @@ async function playRows(userUUID: string, rows: any[], names: Map<string, string
   return out;
 }
 async function sessionRows(userUUID: string, config: any, names: Map<string, string>): Promise<SessionRow[]> {
-  const own = await liveSessionsFor(userUUID);
+  // A channel has no title or runtime to show here.
+  const own = (await liveSessionsFor(userUUID)).filter((s) => !isLiveJellyfinId(s.itemId));
   const scrobbling = scrobblingTrackers();
   return mapWithConcurrency(own, 2, async (s) => {
     const descriptor = await decodeJellyfinId(s.itemId);
@@ -1358,8 +1364,8 @@ export async function dashboardConfiguration(userUUID: string, profile: string |
     };
   });
   const [inProgress, recentlyPlayed] = await Promise.all([
-    foldedPlays(userUUID, names, 'progress', history, envInt('JELLYFIN_DASHBOARD_PROGRESS_MAX', 1000, 1)),
-    foldedPlays(userUUID, names, 'played', history, limit),
+    foldedPlays(userUUID, names, 'progress', historyScope(config, userUUID, history), envInt('JELLYFIN_DASHBOARD_PROGRESS_MAX', 1000, 1)),
+    foldedPlays(userUUID, names, 'played', historyScope(config, userUUID, history), limit),
   ]);
   const shown = profiles.filter((p) => history === null || p.key === history);
   const sessions = (await sessionRows(userUUID, config, names)).filter((s) => history === null || s.profileKey === history);
@@ -1384,7 +1390,7 @@ export async function dashboardConfiguration(userUUID: string, profile: string |
 
 export type PlayKind = 'progress' | 'played';
 
-async function foldedPlays(userUUID: string, names: Map<string, string>, kind: PlayKind, profile: string | null, want: number): Promise<{ rows: PlayRow[]; exhausted: boolean }> {
+async function foldedPlays(userUUID: string, names: Map<string, string>, kind: PlayKind, profile: string | string[], want: number): Promise<{ rows: PlayRow[]; exhausted: boolean }> {
   const read = (n: number) => kind === 'progress'
     ? database.listPlaystateInProgressFor(userUUID, n, profile)
     : database.listViewingHistory(userUUID, n, profile);
@@ -1404,7 +1410,7 @@ export async function dashboardPlays(userUUID: string, profile: string | null, k
   if (!config) return null;
   const from = Math.max(0, offset);
   const size = Math.min(100, Math.max(1, limit));
-  const { rows, exhausted } = await foldedPlays(userUUID, profileNames(config, userUUID), kind, historyKeyOf(config, userUUID, profile), from + size);
+  const { rows, exhausted } = await foldedPlays(userUUID, profileNames(config, userUUID), kind, historyScope(config, userUUID, historyKeyOf(config, userUUID, profile)), from + size);
   const page = rows.slice(from);
   return { kind, profile, offset: from, rows: page, done: exhausted || page.length < size };
 }
@@ -1528,6 +1534,9 @@ export interface ShowRow {
   episodes: number | null;
   watched: number | null;
   total: number | null;
+  left: number | null;
+  leftMs: number | null;
+  newAt: number | null;
 }
 
 const showsMemo = new LRUCache<string, Promise<{ rows: ShowRow[]; ms: number } | null>>({
@@ -1579,6 +1588,9 @@ async function readShows(userUUID: string, profile: string | null): Promise<{ ro
         episodes: step.episodes ?? null,
         watched: step.watched ?? null,
         total: step.total ?? null,
+        left: step.left ?? null,
+        leftMs: step.leftMs ?? null,
+        newAt: step.newAt ?? null,
       };
     });
     const seen = new Set<string>();
@@ -1835,6 +1847,15 @@ export async function dashboardLibrary(userUUID: string, profile: string | null,
       complete: watchlist.complete !== false,
       rows,
     };
+  });
+}
+
+export async function dropShow(userUUID: string, profile: string | null, metaId: string): Promise<boolean | null> {
+  return asProfile(userUUID, profile, async (config) => {
+    const { rateSeries } = require('./dropped');
+    const dropped = await rateSeries(userUUID, config, { k: 'series', i: metaId }, false);
+    forgetMemos(userUUID);
+    return Boolean(dropped);
   });
 }
 
@@ -2171,6 +2192,19 @@ export async function dashboardWatchRemove(userUUID: string, profile: string | n
     const removed = await require('./playstate').recordWatchRemoval(req, itemId, at);
     forgetMemos(userUUID);
     return removed;
+  });
+}
+
+export async function dashboardHistoryRemove(userUUID: string, profile: string | null, itemId: string, at: number): Promise<'removed' | 'unwatched' | false | null> {
+  const { runInViewerScope } = require('./viewer');
+  return runInViewerScope(false, async () => {
+    const req = clientRequest(userUUID, profile || null);
+    const { loadConfig } = require('./context');
+    const config = await loadConfig(req).catch(() => null);
+    if (!config || !scopedTo(config, profile)) return null;
+    const outcome = await require('./playstate').recordViewingTakeBack(req, itemId, at);
+    forgetMemos(userUUID);
+    return outcome;
   });
 }
 

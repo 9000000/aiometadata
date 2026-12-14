@@ -21,6 +21,8 @@ export interface TagDef {
   hideKeywords?: string[];
   hideWords?: string[];
   hideGenres?: string[];
+  /** Catalogs and search keep only titles with one of these genres. */
+  onlyGenres?: string[];
 }
 
 export type CardService = 'simkl' | 'mdblist' | 'publicmetadb' | 'anilist' | 'mal';
@@ -507,6 +509,8 @@ export interface AppConfig {
   jellyfinStreamUrl?: string;
   jellyfinResolveOnOpen?: boolean;
   jellyfinUpcomingMode?: 'airing';
+  /** Films in Upcoming and the calendar are dated by their first home release. Release date when unset. */
+  jellyfinFilmDates?: 'home';
   /** Where a title's similar titles come from. TMDB when unset. */
   jellyfinSimilarSource?: 'simkl';
   jellyfinLatestRows?: boolean;

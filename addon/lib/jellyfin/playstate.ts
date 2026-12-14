@@ -105,11 +105,14 @@ async function watchedAtPercent(req: any): Promise<number> {
   return userUUID ? playedThresholdFor(userUUID, req.jellyfin?.profileId ?? null, req.jellyfin?.config) : serverPlayedThreshold();
 }
 
-/** Played past the watched point, or into the end credits for someone who counts them. */
+/** Played past the watched point: the start of the end credits for someone who counts them, when the file has them, else the watched share. */
 async function reachedWatched(req: any, config: any, session: ResolvedSession, positionMs: number): Promise<boolean> {
-  if (session.runtimeMs && session.runtimeMs > 0 && (positionMs / session.runtimeMs) * 100 >= (await watchedAtPercent(req))) return true;
-  const { inEndCredits } = require('./segments');
-  return inEndCredits(req.params.userUUID, config, session.descriptor, session.itemId, positionMs, session.runtimeMs);
+  if (positionMs > 0) {
+    const { creditsStartMs } = require('./segments');
+    const creditsAt: number | null = await creditsStartMs(req.params.userUUID, config, session.descriptor, session.itemId, session.runtimeMs);
+    if (creditsAt !== null) return positionMs >= creditsAt;
+  }
+  return Boolean(session.runtimeMs && session.runtimeMs > 0 && (positionMs / session.runtimeMs) * 100 >= (await watchedAtPercent(req)));
 }
 
 interface SessionPosition {
@@ -618,6 +621,10 @@ async function report(
 
   if (playedAt && (event === 'start' || event === 'pause' || played === true)) {
     if (event === 'stop') await recordPlaystate(userUUID, profile, session, event, positionMs, played, config);
+    // The trackers were told it finished; notification links still hear the play go on and end.
+    if (event === 'start' || event === 'pause' || event === 'stop') {
+      require('../notifications').notifyPlay(userUUID, config, session, event, { positionMs, played: null, resumed: resumedFrom !== null, app: appFor(req, source) });
+    }
     return;
   }
   await settle(userUUID, config, profile, session, event, positionMs, played, edgeAt, source, { app: appFor(req, source), resumed: resumedFrom !== null });
@@ -699,6 +706,37 @@ export async function recordPlaying(req: any, body: any, source: PlaySourceId = 
 
 export async function recordStopped(req: any, body: any, source: PlaySourceId = 'jellyfin'): Promise<void> {
   await report(req, body, 'stop', source);
+}
+
+/**
+ * A live channel being watched, held only so the session list shows it. Nothing
+ * is written to the history or sent to a tracker, as a channel has no position to keep.
+ */
+export async function recordLiveWatching(req: any, body: any, event: 'start' | 'progress' | 'stop'): Promise<void> {
+  const userUUID = req.params?.userUUID;
+  const itemId = bodyItemId(req, body);
+  if (!userUUID || !itemId) return;
+  const { loadConfig } = require('./context');
+  const config = await loadConfig(req);
+  if (!config) return;
+  const { profileKey } = require('./profiles');
+  const key = `${userUUID}:${profileKey(config)}:${itemId}`;
+  if (event === 'stop') {
+    deletePosition(key);
+    return;
+  }
+  const previous = await getPosition(key);
+  const paused = body?.IsPaused === true || body?.isPaused === true;
+  const device = require('./context').clientInfo(req).deviceId as string;
+  setPosition(key, {
+    positionMs: ticksToMs(body?.PositionTicks ?? body?.positionTicks) ?? 0,
+    at: Date.now(),
+    paused,
+    viewer: req.jellyfin?.profileId ?? previous?.viewer ?? null,
+    device,
+    app: appOf(req),
+    playSession: playSessionOf(body) ?? previous?.playSession,
+  }, previous !== undefined && previous.paused === paused && previous.device === device);
 }
 
 /** The mark-watched a client offers on an item, taken without it being played. */
@@ -1037,6 +1075,28 @@ export async function recordWatchRemoval(req: any, itemId: string, at: number): 
     payload: { type: session.stremioType, id: session.videoId, from: at, to: at, latest, remove: true },
   }))).catch((error: any) => logger.debug(`Deleting a viewing on trackers failed for ${session.videoId}: ${error?.message || error}`));
   return true;
+}
+
+/** Takes one viewing out of the history: a title watched more than once loses that viewing, one watched once is marked unwatched. */
+export async function recordViewingTakeBack(req: any, itemId: string, at: number): Promise<'removed' | 'unwatched' | false> {
+  if (await recordWatchRemoval(req, itemId, at)) return 'removed';
+  const userUUID = req.params?.userUUID;
+  const { loadConfig } = require('./context');
+  const config = userUUID ? await loadConfig(req) : null;
+  const session = config ? await resolveSession(userUUID, itemId) : null;
+  if (!config || !session) return false;
+  const { profileKey } = require('./profiles');
+  const { videoIdAliases } = require('./aliases');
+  const spellings = [session.videoId, ...session.aliases, ...(await videoIdAliases(session.videoId, config).catch(() => [] as string[]))];
+  const runtimeMs = session.runtimeMs ?? 0;
+  const sameViewing = Math.max(runtimeMs > 0 ? runtimeMs : envInt('JELLYFIN_REWATCH_MIN_GAP_MINUTES', 10, 0) * 60_000, 60_000);
+  const database: any = require('../database');
+  const watches: Array<{ video_id: string; watched_at: number }> = await database.listWatchesFor(userUUID, profileKey(config), spellings, true);
+  const viewings = Math.max(0, ...spellings.map((id) => watches.filter((row) => row.video_id === id).length));
+  // Anything but one viewing near `at` means the page was out of date, and a mark would undo more than was asked.
+  if (viewings !== 1 || !watches.some((row) => Math.abs(row.watched_at - at) <= sameViewing)) return false;
+  await recordUnplayed(req, { ItemId: itemId }, 'dashboard');
+  return 'unwatched';
 }
 
 /** The episode and every aired one before it in its series, specials left out. */

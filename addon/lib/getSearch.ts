@@ -406,7 +406,7 @@ async function performKitsuSearch(type: string, query: string, language: string,
           return {
             id: config.mal?.useImdbIdForCatalogAndSearch && imdbId && !isMovie ? id : `kitsu:${kitsuId}`,
             type: mediaType,
-            name: Utils.getKitsuLocalizedTitle(item.titles, language) || item.canonicalTitle,
+            name: Utils.getKitsuLocalizedTitle(item.titles, language, item.canonicalTitle),
             poster: finalPoster,
             logo: logo || null,
             background: isMovie ? item.coverImage?.original : background || null,

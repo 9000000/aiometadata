@@ -3,7 +3,8 @@
 import { createHash } from 'crypto';
 import { LRUCache } from 'lru-cache';
 import consola from 'consola';
-import { isDiscoverCatalogId, applyDiscoverSignature } from './discoverCatalogSignature';
+import { isDiscoverCatalogId, applyDiscoverSignature, getDiscoverParams } from './discoverCatalogSignature';
+import { withResolvedSeason } from './animeSeason';
 import { defaultsToNoneGenre } from './genreNoneDefault';
 import { isMovieLensExploreId } from './movielensCatalogIds';
 import { envInt } from '../utils/envNumber';
@@ -20,13 +21,18 @@ export function applyCatalogKeyArgs(args: Record<string, any>, catalogId: string
 
   if (isDiscoverCatalogId(catalogId)) {
     applyDiscoverSignature(args, catalogConfig);
+    const params = getDiscoverParams(catalogConfig) || {};
+    const resolved = withResolvedSeason(params);
+    if (resolved !== params) args.season = `${resolved.season}${resolved.seasonYear}`;
   } else if (catalogId.startsWith('trakt.') || catalogId.startsWith('anilist.') || catalogId.startsWith('streaming.') || catalogId.startsWith('tmdb.year') || catalogId.startsWith('tmdb.language')) {
     if (catalogConfig?.sort) args.sort = catalogConfig.sort;
     if (catalogConfig?.sortDirection) args.sortDirection = catalogConfig.sortDirection;
     if (catalogId.startsWith('tmdb.year') && typeof catalogConfig?.minVotes === 'number') args.minVotes = catalogConfig.minVotes;
   } else if (catalogId.startsWith('mdblist.')) {
+    if (catalogId.startsWith('mdblist.discover.')) applyDiscoverSignature(args, catalogConfig);
     if (catalogConfig?.sort) args.sort = catalogConfig.sort;
     if (catalogConfig?.order) args.order = catalogConfig.order;
+    if (catalogConfig?.metadata?.excludeAnime) args.excludeAnime = true;
     if (supportsMdblistScoreFilters(catalogConfig)) {
       if (typeof catalogConfig.filter_score_min === 'number') args.filter_score_min = catalogConfig.filter_score_min;
       if (typeof catalogConfig.filter_score_max === 'number') args.filter_score_max = catalogConfig.filter_score_max;
@@ -46,7 +52,7 @@ export function applyCatalogKeyArgs(args: Record<string, any>, catalogId: string
     if (ml.includeRated) args.includeRated = true;
   }
 
-  if (catalogId === 'trakt.upnext' || catalogId === 'mdblist.upnext' || catalogId.startsWith('simkl.upnext')) {
+  if (catalogId === 'trakt.upnext' || catalogId === 'mdblist.upnext' || catalogId === 'publicmetadb.upnext' || catalogId.startsWith('simkl.upnext')) {
     args.useShowPoster = typeof catalogConfig?.metadata?.useShowPosterForUpNext === 'boolean'
       ? catalogConfig.metadata.useShowPosterForUpNext
       : false;
@@ -107,11 +113,12 @@ export async function applyCatalogKeyStamps(args: Record<string, any>, catalogId
     }
   }
 
-  if (catalogId.startsWith('mdblist.watchlist') && config.apiKeys?.mdblist) {
+  const ownList = catalogId.startsWith('mdblist.') ? require('../utils/mdbList').ownListOf(catalogId) : null;
+  if (ownList && config.apiKeys?.mdblist) {
     try {
-      const { watchlistActivityStamp } = require('../utils/mdbList');
-      const watchlistedAt = await watchlistActivityStamp(config.apiKeys.mdblist);
-      if (watchlistedAt) args._mdblistAct = watchlistedAt;
+      const { ownListActivityStamp } = require('../utils/mdbList');
+      const changedAt = await ownListActivityStamp(config.apiKeys.mdblist, ownList.listId);
+      if (changedAt) args._mdblistAct = changedAt;
     } catch (e: any) {
       logger.warn(`MDBList activity stamp failed for ${catalogId}: ${e.message}`);
     }

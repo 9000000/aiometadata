@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
 // Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 const { tvdbLanguageChain, pickArtwork }: any = require('../utils/tvdbLanguage');
+import { createHash } from 'crypto';
 import { config } from 'dotenv';
 config();
-import { cacheWrapTvdbApi, cacheWrapGlobal, classifyResult, stableStringify } from './getCache.js';
+import { cacheWrapGlobal, cacheWrapTvdbApi, classifyResult, stableStringify } from './getCache.js';
 import { LRUCache } from 'lru-cache';
 import { to3LetterCode } from './language-map.js';
 import { readsBySeason } from '../utils/episodeOrder';
@@ -890,66 +891,51 @@ function tvdbIdFromRemoteIdResults(results: any[], type: string): number | null 
   return match?.[key]?.id ?? null;
 }
 
-async function findByImdbId(imdbId: string, config: UserConfig): Promise<TvdbSearchResult[]> {
+// Short, so an id added to TVDB shows up soon: found ids are kept by the id cache.
+const REMOTE_ID_SEARCH_TTL = 60;
+
+async function searchRemoteId(remoteId: string, token: string, config: UserConfig): Promise<TvdbSearchResult[]> {
+  // Per key, so a rejected key fails only its own searches.
+  const keyHash = createHash('sha256').update(config.apiKeys?.tvdb || globalTvdbKey()).digest('hex').slice(0, 16);
+  return cacheWrapGlobal(`tvdb-api:remoteid:${keyHash}:${remoteId}`, async () => {
+    const requestTracker = require('./requestTracker');
+    const startTime = Date.now();
+    try {
+      const response = await tvdbHttpRequest(`${TVDB_API_URL}/search/remoteid/${remoteId}`, {
+        headers: { 'Authorization': `Bearer ${token}` },
+      });
+      const results = (response.data as any)?.data;
+      if (results === undefined) throw new Error('TVDB sent an unreadable reply');
+      requestTracker.trackProviderCall('tvdb', Date.now() - startTime, true);
+      return results || [];
+    } catch (error) {
+      requestTracker.trackProviderCall('tvdb', Date.now() - startTime, false);
+      throw error;
+    }
+  }, REMOTE_ID_SEARCH_TTL, { upstream: true, maxRetries: 0, returnUnsaved: true });
+}
+
+async function findByRemoteId(remoteId: string, config: UserConfig): Promise<TvdbSearchResult[]> {
   const token = await getAuthToken(config.apiKeys?.tvdb, config.userUUID);
   if (!token) return [];
-  
-  const startTime = Date.now();
   try {
-    const response = await tvdbHttpRequest(`${TVDB_API_URL}/search/remoteid/${imdbId}`, {
-      headers: { 'Authorization': `Bearer ${token}` },
-    });
-    
-    const responseTime = Date.now() - startTime;
-    
-    // Track successful request
-    const requestTracker = require('./requestTracker');
-    requestTracker.trackProviderCall('tvdb', responseTime, true);
-    
-    const results = (response.data as any)?.data || [];
-    const consola = require('consola');
-    consola.debug(`[TVDB] Found TVDB ID for IMDB ID ${imdbId}:`, results);
-    return results;
+    return await searchRemoteId(remoteId, token, config);
   } catch (error) {
-    // Track failed request
-    const responseTime = Date.now() - startTime;
-    const requestTracker = require('./requestTracker');
-    requestTracker.trackProviderCall('tvdb', responseTime, false);
-    
-    logger.error(`[findByImdbId] Error finding TVDB by IMDb ID ${imdbId}:`, (error as Error).message);
+    logger.error(`[findByRemoteId] Error finding TVDB by remote ID ${remoteId}:`, (error as Error).message);
     return [];
   }
 }
 
-async function findByTmdbId(tmdbId: string, config: UserConfig): Promise<TvdbSearchResult[]> {
-  const token = await getAuthToken(config.apiKeys?.tvdb, config.userUUID);
-  if (!token) return [];
-  
-  const startTime = Date.now();
-  try {
-    const response = await tvdbHttpRequest(`${TVDB_API_URL}/search/remoteid/${tmdbId}`, {
-      headers: { 'Authorization': `Bearer ${token}` },
-    });
-    
-    const responseTime = Date.now() - startTime;
-    
-    // Track successful request
-    const requestTracker = require('./requestTracker');
-    requestTracker.trackProviderCall('tvdb', responseTime, true);
-    
-    const results = (response.data as any)?.data || [];
-    
-    return results;
-  } catch (error) {
-    // Track failed request
-    const responseTime = Date.now() - startTime;
-    const requestTracker = require('./requestTracker');
-    requestTracker.trackProviderCall('tvdb', responseTime, false);
-    
-    logger.error(`[findByTmdbId] Error finding TVDB by TMDB ID ${tmdbId}:`, (error as Error).message);
-    return [];
-  }
+/** Whether TVDB lists no series under any of these ids. Throws when TVDB could not be asked. */
+async function hasNoSeriesFor(remoteIds: Array<string | number | null | undefined>, config: UserConfig): Promise<boolean> {
+  const token = await getAuthTokenOrThrow(config.apiKeys?.tvdb, config.userUUID);
+  if (!token) return true;
+  const answers = await Promise.all(remoteIds.filter(Boolean).map(id => searchRemoteId(String(id), token, config)));
+  return answers.every(results => !tvdbIdFromRemoteIdResults(results, 'series'));
 }
+
+const findByImdbId = findByRemoteId;
+const findByTmdbId = findByRemoteId;
 
 async function getAllGenres(config: UserConfig): Promise<TvdbGenre[]> {
   const token = await getAuthToken(config.apiKeys?.tvdb, config.userUUID);
@@ -1448,6 +1434,7 @@ export {
   getPersonExtended,
   getSeriesEpisodes,
   findByImdbId,
+  hasNoSeriesFor,
   findByTmdbId,
   getAllGenres,
   getAllLanguages,
@@ -1495,6 +1482,7 @@ module.exports = {
   getPersonExtended,
   getSeriesEpisodes,
   findByImdbId,
+  hasNoSeriesFor,
   findByTmdbId,
   getAllGenres,
   getAllLanguages,

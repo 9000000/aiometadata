@@ -158,8 +158,9 @@ to every visitor, so which one you reach for depends on who uses the instance.
 
 #### `BUILT_IN_TMDB_API_KEY`, `BUILT_IN_TVDB_API_KEY`, `BUILT_IN_FANART_API_KEY`, `BUILT_IN_RPDB_API_KEY`
 - **Optional**: Yes
-- **Description**: Used for any user who has not supplied their own key. They are never sent to the browser: `/api/config` publishes only `hasBuiltInTmdb` and `hasBuiltInTvdb`, so the UI can hide the field without seeing the key. This is the way to fund an instance other people use.
+- **Description**: Used for any user who has not supplied their own key. They are never sent to the browser: `/api/config` publishes only that they are set (`hasBuiltInTmdb`, `hasBuiltInTvdb`, `hasBuiltInRpdb`), so the UI can say so without seeing the key. This is the way to fund an instance other people use.
 - **Note**: Every request from every user is billed to these keys, so mind the provider's rate limits.
+- **RPDB**: Posters fetched with the server's key always pass through this server, also for users who have **Proxy Rating & Custom Art** off, because an RPDB address contains the key. It is only sent to `api.ratingposterdb.com`. Set `IMAGE_PROXY_SIGNING_SECRET` or `ADMIN_KEY` so that only links this server issued can use it.
 
 #### `BUILT_IN_MDBLIST_API_KEY`, `BUILT_IN_GEMINI_API_KEY`
 - **Optional**: Yes
@@ -367,7 +368,7 @@ to every visitor, so which one you reach for depends on who uses the instance.
 ### `MAL_SOCKS_PROXY_URL`
 - **Optional**: Yes
 - **Description**: SOCKS proxy for Jikan API requests (if your IP is rate-limited)
-- **Format**: `socks5://user:pass@host:port` or `socks4://host:port`
+- **Format**: `socks5://user:pass@host:port`
 - **Example**: `MAL_SOCKS_PROXY_URL=socks5://user:pass@proxy.example.com:1080`
 
 ---
@@ -537,22 +538,6 @@ This feature warms **ALL** enabled catalogs (TMDB, MAL, MDBList, Custom Manifest
 - **Description**: Automatically trigger catalog warmup when `CACHE_EPOCH` changes. The warmer compares the current epoch against the last one stored in Redis and, if they differ, runs a warmup immediately — bumping the epoch supersedes every existing key, so the cache is genuinely empty and worth refilling.
 - **Example**: `CATALOG_WARMUP_AUTO_ON_EPOCH_CHANGE=true`
 - **Note**: Requires `CACHE_WARMUP_MODE=comprehensive`. Formerly `CATALOG_WARMUP_AUTO_ON_VERSION_CHANGE`, which is still accepted: keys used to be prefixed with the addon version, so a release invalidated everything. They now carry `e<CACHE_EPOCH>:` instead, and a release on its own invalidates nothing — warming on it just repeated work against a valid cache.
-
----
-
-## Cache Cleanup Scheduler
-
-### `CACHE_CLEANUP_AUTO_ENABLED`
-- **Default**: `true`
-- **Description**: Enable/disable automatic cache cleanup scheduling
-- **Example**: `CACHE_CLEANUP_AUTO_ENABLED=false`
-- **Note**: When disabled, cache cleanup can still be triggered manually via the dashboard
-
-### `CACHE_CLEANUP_WINDOW`
-- **Default**: *(any time)*
-- **Description**: The hours automatic cache cleanup may run, as `start-end` in the server's time zone (`TZ`). Cleanup runs every 6 hours; one that comes due outside the hours waits for them to open.
-- **Example**: `CACHE_CLEANUP_WINDOW=03:00-05:00`
-- **Replaces**: `CACHE_CLEANUP_QUIET_HOURS_ENABLED` and `CACHE_CLEANUP_QUIET_HOURS`. Those still work when this is unset; values saved in the dashboard are converted on the next start.
 
 ---
 
@@ -1358,10 +1343,6 @@ MAL_WARMUP_DECADES=true
 
 # Cache
 ENABLE_CACHE_WARMING=true
-
-# Cache Cleanup Scheduler
-CACHE_CLEANUP_AUTO_ENABLED=true
-CACHE_CLEANUP_WINDOW=
 ```
 
 ### Shared Hosting Setup (.env)

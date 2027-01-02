@@ -29,25 +29,35 @@ keeps the headers in line with the map below.
 whole folder):
 
 <!-- fsl-paths:start -->
+- `addon/lib/handpicked/**`
 - `addon/lib/jellyfin/**`
 - `addon/lib/mediaServers/**`
 - `addon/lib/notifications/**`
 - `addon/lib/trackers/**`
 - `configure/src/components/dashboard/**`
+- `configure/src/components/handpicked/**`
 - `configure/src/components/jellyfin/**`
+- `configure/src/components/join/**`
 - `configure/src/components/notifications/**`
 - `addon/lib/catalogKeyArgs.ts`
+- `addon/lib/collectionBuilder/catalogCopy.ts`
 - `addon/lib/collectionBuilder/homeOrder.ts`
+- `addon/lib/collectionBuilder/introFormats.ts`
 - `addon/lib/collectionBuilder/mergeModes.ts`
 - `addon/lib/configSession.ts`
 - `addon/lib/dashboardApp.ts`
 - `addon/lib/dashboardKeySession.ts`
+- `addon/lib/signIns.ts`
+- `addon/lib/serverRatingKey.ts`
 - `addon/lib/featureDatabase.ts`
 - `addon/lib/playSources.ts`
 - `addon/lib/tmdbSeriesRuntime.ts`
 - `addon/lib/stremioEventStatus.ts`
 - `addon/lib/stremioEvents.ts`
 - `addon/lib/trackerActivity.ts`
+- `addon/utils/bodyBuffers.ts`
+- `addon/utils/gzipResponse.ts`
+- `addon/utils/recommendations/trackerHistory.ts`
 - `addon/utils/socksProxy.ts`
 - `addon/utils/titleMatch.ts`
 - `addon/utils/yieldEvery.ts`
@@ -65,6 +75,8 @@ whole folder):
 - `configure/src/components/users/Face.tsx`
 - `configure/src/components/users/HouseholdUsers.tsx`
 - `configure/src/components/users/InstallLinks.tsx`
+- `configure/src/components/users/OwnPassword.tsx`
+- `configure/src/components/users/picture.ts`
 - `configure/src/hooks/useDashboardQueries.ts`
 - `configure/src/hooks/useJellyfinServer.ts`
 - `configure/src/hooks/useMediaServerStatus.ts`
@@ -78,8 +90,10 @@ whole folder):
 - `configure/src/lib/notifications.ts`
 - `configure/src/lib/nuvioAccount.ts`
 - `configure/src/lib/ownPage.ts`
+- `configure/src/lib/ownSignIn.ts`
 - `configure/src/lib/phoneSheet.ts`
 - `configure/src/lib/radioKeys.ts`
+- `configure/src/lib/recommendationJobs.ts`
 - `configure/src/lib/stremioAccount.ts`
 <!-- fsl-paths:end -->
 

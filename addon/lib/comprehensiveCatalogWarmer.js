@@ -26,7 +26,7 @@ const { runWithRequestContext } = require('./logBuffer.js');
 const posterCacheConfig = require('./posterCache/config.js');
 const { collectWarmupTargets, extractIdsFromWarmerMeta } = require('./warmupTargets.js');
 const imageWarmQueue = require('./posterCache/warmQueue.js');
-const { isEndOfList, listedTotalOf } = require('./catalogPagination');
+const { pageMarks } = require('./catalogPagination');
 const { usesTrailerAddon, queueTrailerWarm, trailerWarmStats, resetTrailerWarm } = require('./trailerProjection');
 
 function pinnedCollectionTasks(config, enabledCatalogs) {
@@ -384,10 +384,7 @@ class ComprehensiveCatalogWarmer {
   // full, when the catalog was built.
   projectCatalogResult(result) {
     const projected = projectCatalogPayloadForCache(result);
-    if (isEndOfList(result?.metas) && projected && typeof projected === 'object') projected.endOfList = true;
-    // The page is cached as JSON, which would drop the count the source attached to the array.
-    const listed = listedTotalOf(result?.metas);
-    if (listed !== undefined && projected && typeof projected === 'object') projected.listed = listed;
+    if (projected && typeof projected === 'object') Object.assign(projected, pageMarks(result?.metas));
     return projected;
   }
 
@@ -795,7 +792,7 @@ class ComprehensiveCatalogWarmer {
     const window = runWindow('CATALOG_WARMUP');
     if ((!force || options.respectWindow) && !insideWindow(window)) {
       this.log('info', `Outside warming hours (${window.text}); waiting for them`);
-      return false;
+      return null;
     }
 
     // Reset stop flag at start
@@ -832,7 +829,7 @@ class ComprehensiveCatalogWarmer {
             const skipIds = new Set(['trakt.upnext', 'mdblist.upnext', 'publicmetadb.upnext', 'simkl.upnext', 'simkl.upnext.anime', 'tmdb.favorites', 'tmdb.watchlist']);
             const { isRecommendationCatalog } = require('../utils/recommendations/catalog');
             const enabledCatalogs = allCatalogs.filter(c =>
-              c.source !== 'merged' && !skipIds.has(c.id) && !isRecommendationCatalog(c.id) && !c.id.startsWith('aiom.watchlist.') && !c.metadata?.accountOwner &&
+              c.source !== 'merged' && !skipIds.has(c.id) && !isRecommendationCatalog(c.id) && !c.id.startsWith('aiom.watchlist.') && !c.id.startsWith('handpicked.') && !c.metadata?.accountOwner &&
               c.cacheTTL !== 0 && (jikan.isJikanEnabled() || !jikan.isJikanCatalogId(c.id)) &&
               (c.enabled || mergedChildIds.has(`${c.id}:${c.type}`))
             );
@@ -1016,7 +1013,7 @@ class ComprehensiveCatalogWarmer {
           return true;
         } else {
           this.log('warn', 'Epoch change warmup was skipped or failed');
-          return false;
+          return warmupCompleted;
         }
       } else if (!lastEpoch) {
         await redis.set(epochKey, currentEpoch);
@@ -1092,12 +1089,15 @@ class ComprehensiveCatalogWarmer {
   async scheduleNextWarmup() {
     // Run warmup and schedule the next one after it completes
     this.log('info', 'Starting warmup cycle...');
-    const didRun = await this.runWarmup();
+    let didRun = await this.checkEpochAndWarmIfNeeded();
+    if (didRun === false) didRun = await this.runWarmup();
+    const heldByWindow = didRun === null;
     
     // nextRun is already updated by runWarmup() if it executed
     // Calculate delay until next scheduled run
     const MIN_RETRY_DELAY_MS = 60 * 1000;
     let delayMs;
+    let nextCheck;
     if (this.stats.nextRun) {
       // Calculate delay based on the scheduled nextRun time
       const nextRunTime = new Date(this.stats.nextRun).getTime();
@@ -1105,21 +1105,23 @@ class ComprehensiveCatalogWarmer {
       delayMs = Math.max(MIN_RETRY_DELAY_MS, nextRunTime - now);
       
       const delayMinutes = Math.round(delayMs / 60000);
-      this.log('info', `Next check scheduled in ${delayMinutes} minutes`);
+      nextCheck = `Next check scheduled in ${delayMinutes} minutes`;
     } else {
       // Fallback to interval if nextRun is not set
       delayMs = this.config.intervalHours * 60 * 60 * 1000;
-      this.log('info', `Next check scheduled in ${this.config.intervalHours} hours`);
+      nextCheck = `Next check scheduled in ${this.config.intervalHours} hours`;
     }
     
     const untilWindow = msUntilWindow(runWindow('CATALOG_WARMUP'));
-    if (!didRun && untilWindow > delayMs) {
-      delayMs = untilWindow;
-      this.log('info', `Next check when warming hours open, in ${Math.round(delayMs / 60000)} minutes`);
+    const waitForWindow = untilWindow > 0 && (!this.stats.nextRun || untilWindow > delayMs);
+    if (heldByWindow || (!didRun && waitForWindow)) {
+      delayMs = Math.max(MIN_RETRY_DELAY_MS, untilWindow);
+      nextCheck = `Next check when warming hours open, in ${Math.round(delayMs / 60000)} minutes`;
     } else if (!didRun && delayMs < MIN_RETRY_DELAY_MS) {
       delayMs = MIN_RETRY_DELAY_MS;
-      this.log('info', 'Warmup skipped - retrying in 1 minute');
+      nextCheck = 'Warmup skipped - retrying in 1 minute';
     }
+    this.log('info', nextCheck);
     
     // Schedule the next check based on calculated delay
     setTimeout(async () => {

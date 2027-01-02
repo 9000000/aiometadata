@@ -6,6 +6,7 @@ import consola from 'consola';
 import { envInt } from '../../utils/envNumber';
 import { tmdbBackdropSize, tmdbLandscapeSize, tmdbLogoSize, tmdbPosterSize } from '../../utils/tmdbImageSize';
 import { mapWithConcurrency } from '../../utils/concurrency';
+import { sendJson } from '../../utils/sendJsonText';
 import { hasAgeRatingCap } from '../../utils/ageRating';
 import { createHash, randomUUID, timingSafeEqual } from 'crypto';
 import {
@@ -20,6 +21,10 @@ import {
   clientListed,
 } from './context';
 import { mintToken, readToken, revokeToken } from './tokens';
+import { clientAddress } from '../authRoutes';
+import { ownPageAddressLimit } from './ownPage';
+import { approveOwnDevice, cancelInvite, choosePassword, invitePerson, openJoin, ownPasswordOpens, ownSignIns, removeOwnSignIn } from './ownSignIn';
+import { admitPlaySession, issuePlaySession, PLAYBACK_PATHS, playSessionAsked, SUBTITLE_PATHS, VIDEO_PATHS } from './playSessions';
 import { pinOpens, splitSecret } from './pins';
 import {
   EMPTY_USER_DATA,
@@ -39,6 +44,7 @@ import {
   imageInfos,
   parseYear,
   lookupByName,
+  userConfiguration,
 } from './dto';
 import { buildViews, catalogView, collectionTypeFor, findCatalogByViewId, getCatalogs, getSearchableCatalogs, isBoxSetCatalog, isBrowsable, requiresGenre, rowFor } from './views';
 import { decodeJellyfinId, decodeLiveId, encodeProgramId, type Descriptor } from './ids';
@@ -48,20 +54,22 @@ import { createRedisStore } from './syncplay/store';
 import { noteDefaultSource, noteGroupPlaying, preferGroupRelease, recordedDefaultFirst } from './syncplay/releases';
 import { deviceBack, deviceGone, leaveOnLogout, memberFor, registerSyncPlay, registerSyncPlayPublic, startSweep, type SyncPlayDeps } from './syncplay/routes';
 import { artTag, imageTag, isWideTag } from './imageTags';
-import { ANIME_TAG, buildEpisodes, buildEpisodesOf, episodeIdOf, episodeVideos, buildSeasons, withSeasonAnimeIds, fetchCatalogPage, fetchMeta, fetchWindow, servedOrder, filterByIncludeTypes, typesNarrowNothing, hasWantedTag, isAnimeCatalogType, sortItems, wantedTags, includeTypesFilter, listFilterKey, officialRatingOf, buildEpisode, findEpisodeVideo, knownCatalogLength, metaToBaseItem, pageChildren, pageEpisodes, ratingFields, recallArt, recallImages, rememberArt, rememberImages, sortNameFor, warmCatalogLengths, isLandscapeCatalog, showLandscape, productionYear, originalLanguage, studioDescriptorsOf, wantedYears, extraFiltersOf, type Window } from './items';
+import { ANIME_TAG, buildEpisodes, buildEpisodesOf, episodeIdOf, episodeVideos, buildSeasons, withSeasonAnimeIds, fetchCatalogPage, fetchMeta, fetchWindow, servedOrder, filterByIncludeTypes, holdsFilmsAndShows, typesNarrowNothing, hasWantedTag, isAnimeCatalogType, sortItems, wantedTags, includeTypesFilter, listFilterKey, officialRatingOf, buildEpisode, findEpisodeVideo, knownCatalogLength, metaToBaseItem, pageChildren, pageEpisodes, ratingFields, recallArt, recallImages, rememberImages, rememberListedArt, followsTag, hasArt, sortNameFor, warmCatalogLengths, isLandscapeCatalog, showLandscape, productionYear, originalLanguage, studioDescriptorsOf, wantedYears, extraFiltersOf, type Window } from './items';
 import { dashedGuid, encodeJellyfinId, normaliseJellyfinId, parseStremioId, stremioIdFor } from './ids';
-import { canPlay, coalesce, defaultToOriginalAudio, fetchStreams, FULL_SUPPORT, isOriginalLanguage, playSupportOf, type PlaySupport, fileFor, languageCode, languageName, mediaSourceFor, normaliseStreamBase, forgetDuration, placeholderMediaSource, recallDuration, recallFailure, recallIssued, recallStreams, rememberDuration, rememberIssued, rememberFailure, rememberStreams, runtimeTicksFrom, streamClient, streamsState, streamUserAgent, toNotice, toPlayable, type StreamClient } from './streams';
+import { canPlay, coalesce, fetchStreams, FULL_SUPPORT, playSupportOf, type PlaySupport, fileFor, languageCode, languageName, mediaSourceFor, normaliseStreamBase, forgetDuration, placeholderMediaSource, recallDuration, recallFailure, recallIssued, recallStreams, rememberDuration, rememberIssued, rememberFailure, rememberStreams, runtimeTicksFrom, streamClient, streamsState, streamUserAgent, toNotice, toPlayable, visualTagsOf, type StreamClient } from './streams';
 import { fetchAddonSubtitles, formatOf, pickStreamFirst, type PreferredLanguages, recallOffered, rememberOffered, subtitleBody, subtitleCodecFor, subtitleExtensionOf, subtitleFormatFor, subtitleLanguage, type SubtitleTrack } from './subtitles';
 import { subtitleLanguageName, subtitleMenuTitles } from './subtitles';
 import { heldNextUp, memoNextUp, resumeSnapshot, resumeUserData } from './resume';
+import { withRowArt } from './rowArt';
 import { animeSequels } from './sequels';
 import { listSeasonFingerprints, saveSeasonFingerprint } from './fingerprints';
 import { isAnimeTitle, showIdentity } from './canonicalIds';
 import { keepsAnimeOnly, sourceFor } from './trackerSource';
-import { refreshSeriesIndex, seriesIndex, warmSeriesIndex } from './episodeIndex';
+import { refreshSeriesIndex, seriesIndex, warmSeriesIndex, libraryDescendantsOn } from './episodeIndex';
 import { authorizeQuickConnect, claimQuickConnect, initiateQuickConnect, quickConnectResult, readQuickConnect } from './quickConnect';
 import { playbackAllowed, viewingTimeZone } from './viewingHours';
-import { avatarTag, keepsUnderProfileCap, listProfiles, profileById, profileByName, profileByUserId, profileKey, profileTags, scopeConfigToProfile, type Profile } from './profiles';
+import { isPicturePath, sendPicture } from './pictures';
+import { avatarTag, everyoneUserId, keepsUnderProfileCap, listProfiles, profileById, profileByName, profileByUserId, profileKey, profileTags, scopeConfigToProfile, type Profile } from './profiles';
 import { itemSegments, segmentId, type SegmentType } from './segments';
 import { hasCreditDate, personByName, personCredits, resolvePerson, similarTitles } from './people';
 import { titleCards } from '../titleCards';
@@ -69,6 +77,8 @@ import { allBoxSets, boxSetGenres, boxSetMembers, boxSetsDeep, boxSetsFor, boxSe
 import { applyWatchlistState, entryItemType, orderWatchlist, setWatchlisted, watchlistEntries, watchlistItems } from './watchlist';
 import { asksForFavourites, asksForResumable, carriesProviderId, chainPicks, excludedKey, excludedTitles, facetsOf, imdbKindsOf, listTotal, oneTitlePerNumber, providerIdsAsked, studioFilterOf, titleIdsFor, withoutTitles, yearItems } from './libraryFilters';
 import { studioListing, yearListing } from './discoverPages';
+import { DESCENDANTS_PAGE_MAX, LibraryUnavailable, descendantKindsAsked, holdsShows, libraryDescendants } from './libraryDescendants';
+import { filmKeys, oneDatePerFilm, popularReleases, popularReleasesKey } from './popularReleases';
 import { hasTmdbKey } from '../getTmdb';
 import { applyRatings, applyWatchedState, finishedSeries, ownNextUpRows, seriesCountsAmong, upcomingFollowed, watchedAmong, watchedHistory, watchedSnapshot, type NextUpRow, type UpcomingRow } from './watched';
 import { cachedArtwork, heldArtwork, type Artwork } from './artwork';
@@ -76,9 +86,12 @@ import { oneIdAsked, withCriticRatings } from './criticRatings';
 import { ImageQueueFull, SIZED_WIDTH, imageQueueFull, inImageSlot, shrinkToWidth, widthStep } from '../posterCache/resize';
 import { IMAGE_CSP } from '../posterCache/proxyResponse';
 import { registerStubs } from './stubs';
+import { registerThemeSongs } from './themeSongs';
+import { checkIndex } from './themeIndex';
 import { createAddonReader, hash as addonHash } from './addonReader';
 import { liveTvEnabled, liveTvFor, liveTvReady, liveTvRecall, type GateDeps } from './livetv/gate';
 import { registerLiveTv } from './livetv/routes';
+import { noteFilmVersion, registerIntros } from './intros';
 import { liveAllowed, liveFavourite, liveGroups, liveItem, livePlayback, liveSearch, liveTvViewFor, type HandlerDeps } from './livetv/handlers';
 import { livePrimaryKind, liveTvViewId } from './livetv/items';
 import { liveReportGuard } from './livetv/reports';
@@ -89,11 +102,16 @@ import { answerPlaylistListing, hasPlaylists, playlistAsItem, playlistConcurrenc
 import { noteWantsPeople } from './viewer';
 import { absoluteNumberOf, episodeFileIndex } from './packFiles';
 import { decodeCursor, exportRow, findUser, historyPage, historyUsers, isEpisodeVideo, itemIdForVideo, userByKey, videoIdsOf } from './history';
-import { audioLanguagesFor, clientPlayedAt, forgetUserSettings, liveSessionsFor, recordPlayed, recordPlayedUpTo, recordLiveWatching, recordPlaying, recordProgress, recordStopped, recordUnplayed, recordUserData, sessionTouchDue, subtitleLanguagesFor, touchSessions, type LiveSession } from './playstate';
+import { clientPlayedAt, liveSessionsFor, recordPlayed, recordPlayedUpTo, recordLiveWatching, recordPlaying, recordProgress, recordStopped, recordUnplayed, recordUserData, saveUserConfiguration, sessionTouchDue, touchSessions, trackPreferencesFor, type LiveSession } from './playstate';
+import { defaultAudioIndex, defaultSubtitleIndex, usesOriginalLanguage, type TrackPreferences } from './trackDefaults';
+import { CULTURES } from './languageTags';
+import { EVERYONE, readUserConfiguration } from './userConfiguration';
+import { givenConfiguration, inTurn, noteGiven } from './givenConfiguration';
 
 const database: any = require('../database');
 
 const logger = consola.withTag('Jellyfin');
+const TOKEN_PARAM = /([?&](?:api_?key|token|x-emby-token|x-mediabrowser-token|playsessionid)=)[^&#]*/gi;
 
 const NUMERIC_ORDER = new Intl.Collator(undefined, { numeric: true });
 const NEXT_UP_LOOKAHEAD = 3;
@@ -301,7 +319,6 @@ function playStateOf(live: LiveSession): any {
     PlayMethod: 'DirectStream',
     RepeatMode: 'RepeatNone',
     PlaybackOrder: 'Default',
-    ...(live.playSession ? { PlaySessionId: live.playSession } : {}),
   };
 }
 
@@ -317,6 +334,7 @@ async function playingSessions(userUUID: string, config: any, serverId: string, 
   });
   const sessions = await Promise.all(live.map(async (s) => {
     const viewer = profileById(config, userUUID, s.viewer ?? (s.profile || null));
+    if (!viewer) return null;
     const scoped = scopeConfigToProfile({ ...config }, userUUID, viewer.id);
     scoped.userUUID = userUUID;
     const item = await nowPlayingItem(userUUID, scoped, serverId, s.itemId, channel).catch(() => null);
@@ -344,6 +362,10 @@ function baseFor(req: any): string {
   return `${localAddress(req)}/jellyfin/${req.params.userUUID}`;
 }
 
+function avatarAddress(req: any, { avatar }: Profile): string | null {
+  return isPicturePath(avatar) ? `${localAddress(req)}${avatar}` : avatar;
+}
+
 /** Metas a shelf hydrates at once; each cold anime meta is several Jikan calls. */
 function shelfConcurrency(): number {
   return envInt('JELLYFIN_SHELF_META_CONCURRENCY', 4, 1);
@@ -351,7 +373,22 @@ function shelfConcurrency(): number {
 
 /** The profile a signed-in request belongs to, or the unrestricted user. */
 function sessionProfile(req: any, config: any): Profile {
-  return profileById(config, req.params.userUUID, req.jellyfin?.profileId ?? null);
+  const profile = profileById(config, req.params.userUUID, req.jellyfin?.profileId ?? null);
+  if (!profile) throw Object.assign(new Error('This user no longer exists'), { statusCode: 401 });
+  return profile;
+}
+
+/** The profile whose settings a request is for. The main user may name anyone; for the others any id but everyone's means their own. */
+function settingsProfile(req: any, config: any, userId: unknown): string {
+  if (normaliseJellyfinId(String(userId ?? '')) === everyoneUserId(req.params.userUUID)) return EVERYONE;
+  const caller = sessionProfile(req, config);
+  return ((caller.id === null && profileByUserId(config, req.params.userUUID, userId)) || caller).id ?? '';
+}
+
+function refusedEveryones(req: any, res: any, profile: string): boolean {
+  if (profile !== EVERYONE || !req.jellyfin?.profileId) return false;
+  res.status(403).json({ Message: "Only the main user can change everyone's settings" });
+  return true;
 }
 
 /** A request's played filter, in either spelling a client sends it. */
@@ -436,7 +473,8 @@ async function userFor(
   { liveTv = true }: { liveTv?: boolean } = {}
 ): Promise<any> {
   const user = userDto(profile.userId, serverId, profile.name, avatarTag(profile));
-  if (configuration && typeof configuration === 'object') user.Configuration = { ...user.Configuration, ...configuration };
+  if (configuration) user.Configuration = configuration;
+  if (owner) user.aiostreams = { profile: profile.id ?? '', owner: profile.id === null, everyone: dashedGuid(everyoneUserId(owner.userUUID)) };
   if (profile.downloads === false) user.Policy = { ...user.Policy, EnableContentDownloading: false };
   const scoped = owner?.config ? scopeConfigToProfile({ ...owner.config }, owner.userUUID, profile.id ?? null) : null;
   // SyncPlay refuses a user held to an age rating, so the app is told not to offer it.
@@ -449,8 +487,6 @@ async function userFor(
   }
   return user;
 }
-
-const USER_CONFIGURATION_ID = 'user-configuration';
 
 const CACHEABLE_PATH =
   /^\/(items\/[^/]+\/images\/|persons\/[^/]+\/images|userimage|users\/[^/]+\/images|images\/general|videos\/)/i;
@@ -563,6 +599,11 @@ export async function explainNextUp(userUUID: string, config: any, trace: NextUp
   return true;
 }
 
+interface TrackChoice {
+  preferences: TrackPreferences;
+  original: string | null;
+}
+
 export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): any {
   const loginRateLimit = options.loginRateLimit || ((_req: any, _res: any, next: any) => next());
   const router = express.Router({ mergeParams: true, caseSensitive: false });
@@ -625,7 +666,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
   });
 
   router.use((req: any, res: any, next: any) => {
-    const query = req.originalUrl.includes('?') ? `?${req.originalUrl.split('?')[1]}` : '';
+    const query = req.originalUrl.includes('?') ? `?${req.originalUrl.split('?')[1]}`.replace(TOKEN_PARAM, '$1***') : '';
     const line = `${req.method} ${req.path}${query}`;
     const started = process.hrtime.bigint();
     res.once('finish', () => {
@@ -682,7 +723,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const send = (body: any) => {
       if (res.headersSent) return res;
       if (!res.get('Content-Type')) res.set('Content-Type', 'application/json');
-      return res.send(JSON.stringify(body, jsonReplacer(appleTv)));
+      return sendJson(req, res, body, jsonReplacer(appleTv));
     };
     res.json = (body: any) => {
       const rating = res.statusCode < 300 ? withCriticRatings(body, oneIdAsked(req.query)) : null;
@@ -763,6 +804,10 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       res.status(404).end();
       return;
     }
+    if (isPicturePath(profile.avatar)) {
+      await sendPicture(res, profile.avatar, 'no-cache');
+      return;
+    }
     res.redirect(302, profile.avatar);
   };
   router.get(['/Users/:userId/Images/Primary', '/Users/:userId/Images/Primary/:index'], (req: any, res: any) =>
@@ -773,14 +818,14 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
   // --- Authentication ---
 
   /** Compared in constant time so a wrong guess reveals nothing by how long it took. */
-  const signIn = async (req: any, res: any, userUUID: string, config: any, profile: Profile): Promise<void> => {
+  const signIn = async (req: any, res: any, userUUID: string, config: any, profile: Profile, own = false): Promise<void> => {
     const serverId = serverIdFor(userUUID);
-    const token = await mintToken(userUUID, profile.id);
+    const token = await mintToken(userUUID, profile.id, own);
     // Known before the client can open a socket with only this token.
     rememberTokenDevice(userUUID, token, clientInfo(req));
 
     res.json({
-      User: await userFor(profile, serverId, undefined, { config, userUUID }),
+      User: await userFor(profile, serverId, await giveConfiguration(token, userUUID, profile.id ?? ''), { config, userUUID }),
       SessionInfo: sessionInfo(profile.userId, serverId, profile.name, clientInfo(req)),
       AccessToken: token,
       ServerId: serverId,
@@ -804,6 +849,17 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     return stored?.jellyfinAppPassword && matchesAppPassword(stored.jellyfinAppPassword, password) ? stored : null;
   };
 
+  /** The person whose name and own password these are. Any other name is nobody, never the main user. */
+  const personByOwnPassword = async (req: any, userUUID: string, password: string): Promise<{ config: any; profile: Profile } | null> => {
+    const name = String(req.body?.Username ?? req.body?.username ?? '').trim().toLowerCase();
+    const config = name && password ? await database.getUserConfig(userUUID).catch(() => null) : null;
+    if (!config) return null;
+    for (const profile of listProfiles(config, userUUID)) {
+      if (profile.id && profile.name.toLowerCase() === name && (await ownPasswordOpens(userUUID, profile, password, clientAddress(req)))) return { config, profile };
+    }
+    return null;
+  };
+
   router.post('/Users/AuthenticateByName', loginRateLimit, async (req: any, res: any) => {
     const userUUID = req.params.userUUID;
     const password = String(req.body?.Pw ?? req.body?.pw ?? req.body?.Password ?? '');
@@ -818,6 +874,11 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       }
     }
     if (!config) {
+      const person = await personByOwnPassword(req, userUUID, password);
+      if (person) {
+        await signIn(req, res, userUUID, person.config, person.profile, true);
+        return;
+      }
       logger.debug(`Rejected Jellyfin login for ${userUUID}`);
       res.status(401).json({ Message: 'Invalid username or password' });
       return;
@@ -845,7 +906,13 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       return;
     }
 
-    await signIn(req, res, userUUID, config, profileById(config, userUUID, request.profileId));
+    const profile = profileById(config, userUUID, request.profileId);
+    if (!profile) {
+      res.status(401).json({ Message: 'Quick connect request is not approved' });
+      return;
+    }
+
+    await signIn(req, res, userUUID, config, profile, request.own === true);
   });
 
   router.post('/Sessions/Logout', async (req: any, res: any) => {
@@ -864,6 +931,19 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     res.type('html').send(landingPage(req));
   });
 
+  router.get(PLAYBACK_PATHS, admitPlaySession);
+
+  // Every miss falls to the sign-in check, so it is the same 401 whatever was wrong.
+  router.get(SUBTITLE_PATHS, async (req: any, res: any, next: any) => {
+    if (req.jellyfin.token || playSessionAsked(req.query)) return next();
+    const { itemId } = await unwrapMarker(String(req.params.itemId));
+    const sent = recallOffered(subtitleKey(req.params.userUUID, itemId, String(req.params.mediaSourceId)));
+    const track = sent?.tracks[parseInt(String(req.params.index), 10) - sent.start];
+    const converted = track && (await subtitleBody(track.url, formatOf(String(req.params.format))));
+    if (!converted) return next();
+    sendSubtitle(res, converted);
+  });
+
   // --- Authenticated surface ---
 
   router.use(requireAuth);
@@ -877,11 +957,25 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     res.json({ ...systemInfo(serverIdFor(req.params.userUUID), baseFor(req)), aiostreams: extensionInfo(localAddress(req)) });
   });
 
-  // Every user of a configuration signs in with its one password, so a session has
-  // already proved it and only a PIN tells users apart. A user with a PIN asks for it on
-  // every switch, back to itself too, or handing over a signed-in device would hand it over.
-  type Secret = 'pin';
-  const switchNeeds = (_req: any, target: Profile): Secret | null => (target.pin ? 'pin' : null);
+  // A session opened with the configuration's password has proved it, so only a PIN tells
+  // its users apart. A user with a PIN asks for it on every switch, back to itself too, or
+  // handing over a signed-in device would hand it over. A session opened with one user's own
+  // password has proved nothing about the others, so they ask for a password as well.
+  type Secret = 'pin' | 'password' | 'password-pin';
+  const heldTo = (req: any, target: Profile): boolean => req.jellyfin?.own === true && target.id !== (req.jellyfin?.profileId ?? null);
+  const switchNeeds = (req: any, target: Profile): Secret | null => {
+    if (heldTo(req, target)) return target.pin ? 'password-pin' : 'password';
+    return target.pin ? 'pin' : null;
+  };
+
+  /** Whether what was typed opens `target` from this session, and whether by that user's own password. */
+  const switchOpens = async (req: any, userUUID: string, target: Profile, typed: string): Promise<{ own: boolean } | null> => {
+    if (!heldTo(req, target)) return !target.pin || (await pinOpens(userUUID, target, typed)) ? { own: req.jellyfin?.own === true } : null;
+    for (const candidate of typed ? splitSecret(typed) : []) {
+      if (await configForPassword(userUUID, candidate.password)) return (await pinOpens(userUUID, target, candidate.pin)) ? { own: false } : null;
+    }
+    return (await ownPasswordOpens(userUUID, target, typed, clientAddress(req))) ? { own: true } : null;
+  };
 
   router.get('/AIOStreams/Users', async (req: any, res: any) => {
     const userUUID = req.params.userUUID;
@@ -893,7 +987,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const serverId = serverIdFor(userUUID);
     res.json(await Promise.all(listProfiles(config, userUUID).map(async (profile) => ({
       user: await userFor(profile, serverId, undefined, { config, userUUID }),
-      avatar: profile.avatar,
+      avatar: avatarAddress(req, profile),
       hidden: false,
       needs: switchNeeds(req, profile),
     }))));
@@ -907,12 +1001,12 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       res.status(404).json({ Message: 'User not found' });
       return;
     }
-    const needs = switchNeeds(req, profile);
-    if (needs && !(await pinOpens(userUUID, profile, String(req.body?.Pw ?? '')))) {
+    const opened = await switchOpens(req, userUUID, profile, String(req.body?.Pw ?? ''));
+    if (!opened) {
       res.status(401).json({ Message: 'Invalid password' });
       return;
     }
-    await signIn(req, res, userUUID, config, profile);
+    await signIn(req, res, userUUID, config, profile, opened.own);
   });
 
   router.get('/AIOStreams/Activity', async (req: any, res: any) => {
@@ -935,7 +1029,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         const row: any = byKey.get(user.key);
         return {
           user: await userFor(user.profile, serverId, undefined, { config, userUUID }),
-          avatar: user.profile.avatar,
+          avatar: avatarAddress(req, user.profile),
           hidden: false,
           locked: Boolean(user.profile.pin),
           historyOf: dashedGuid(user.key ? user.profile.userId : main.userId),
@@ -1075,7 +1169,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       res.status(403).json({ Message: 'Switch to this user to approve a device for them' });
       return;
     }
-    const request = await authorizeQuickConnect(req.params.userUUID, String(req.query.code ?? req.query.Code ?? ''), profile.id);
+    const request = await authorizeQuickConnect(req.params.userUUID, String(req.query.code ?? req.query.Code ?? ''), profile.id, req.jellyfin?.own === true);
     if (!request) {
       res.status(404).json({ Message: 'Unknown quick connect code' });
       return;
@@ -1091,27 +1185,48 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     res.json({ EnableMetrics: false, ServerName: SERVER_NAME });
   });
 
-  const storedConfiguration = async (req: any, profile: Profile): Promise<any> =>
-    database.getPreferences(req.params.userUUID, profile.id ?? '', USER_CONFIGURATION_ID, '').catch(() => null);
+  const giveConfiguration = (token: string, userUUID: string, profile: string, onFailure: () => any = userConfiguration): Promise<any> =>
+    inTurn(userUUID, profile, async () => {
+      const configuration = await readUserConfiguration(userUUID, profile).then((read) => read.configuration, (error: any) => {
+        logger.warn(`User configuration read failed: ${error?.message || error}`);
+        return onFailure();
+      });
+      if (configuration) await noteGiven(token, profile, configuration);
+      return configuration;
+    });
 
   const meHandler = async (req: any, res: any) => {
     const userUUID = req.params.userUUID;
     const serverId = serverIdFor(userUUID);
     const config = await database.getUserConfig(userUUID);
     const profile = (req.params.userId && profileByUserId(config, userUUID, req.params.userId)) || sessionProfile(req, config);
-    res.json(await userFor(profile, serverId, await storedConfiguration(req, profile), { config, userUUID }));
+    const configuration = heldTo(req, profile) ? undefined : await giveConfiguration(req.jellyfin.token, userUUID, profile.id ?? '');
+    res.json(await userFor(profile, serverId, configuration, { config, userUUID }));
   };
   router.get('/Users/Me', meHandler);
+
+  router.get('/Users/:userId/Configuration', async (req: any, res: any) => {
+    const userUUID = req.params.userUUID;
+    const profile = settingsProfile(req, await database.getUserConfig(userUUID), req.params.userId);
+    const configuration = await giveConfiguration(req.jellyfin.token, userUUID, profile, () => null);
+    if (!configuration) {
+      res.status(503).json({ Message: 'Service Unavailable' });
+      return;
+    }
+    res.json(configuration);
+  });
 
   router.post(['/Users/:userId/Configuration', '/Users/Configuration'], async (req: any, res: any) => {
     const userUUID = req.params.userUUID;
     const config = await database.getUserConfig(userUUID);
-    const profile = (req.params.userId && profileByUserId(config, userUUID, req.params.userId)) || sessionProfile(req, config);
+    const profile = settingsProfile(req, config, req.params.userId);
+    if (refusedEveryones(req, res, profile)) return;
     if (req.body && typeof req.body === 'object') {
-      await database.savePreferences(userUUID, profile.id ?? '', USER_CONFIGURATION_ID, '', req.body).catch((error: any) =>
-        logger.debug(`User configuration save failed: ${error?.message || error}`)
-      );
-      forgetUserSettings(userUUID);
+      const token = req.jellyfin.token;
+      await inTurn(userUUID, profile, async () => {
+        const given = await givenConfiguration(token, profile);
+        await noteGiven(token, profile, await saveUserConfiguration(userUUID, profile, req.body, given));
+      }).catch((error: any) => logger.debug(`User configuration save failed: ${error?.message || error}`));
     }
     res.status(204).end();
   });
@@ -1801,6 +1916,29 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       return;
     }
 
+    const descendantKinds = libraryDescendantsOn() && holdsShows(catalog) ? descendantKindsAsked(req.query) : null;
+    if (descendantKinds) {
+      try {
+        const { items, total } = await libraryDescendants(
+          { userUUID, config, serverId, catalog, extras, excluded: excludedTitleIds },
+          {
+            kinds: descendantKinds,
+            sortBy: req.query.SortBy ?? req.query.sortBy,
+            sortOrder: req.query.SortOrder ?? req.query.sortOrder,
+            startIndex,
+            limit: Math.min(Math.max(0, qInt(req, 'Limit', DESCENDANTS_PAGE_MAX)), DESCENDANTS_PAGE_MAX),
+          }
+        );
+        await applyWatchedState(items, await watchedSnapshot(userUUID, config), userUUID, profileKey(config), config);
+        res.json(itemList(items, total, startIndex));
+      } catch (error: any) {
+        if (!(error instanceof LibraryUnavailable)) throw error;
+        logger.warn(`Seasons and episodes of a library failed: ${error.message}`);
+        res.status(503).json({ Message: 'Service Unavailable' });
+      }
+      return;
+    }
+
     // A grid asking for hundreds at once is answered a folder page at a time, as
     // collection folders are, and reads on by the count; a row is filled as asked.
     const pageCap = envInt('JELLYFIN_LIST_PAGE_MAX', 50, 20);
@@ -1809,7 +1947,8 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const played = await playedPick(req, userUUID, config, catalog.type, serverId, String(parentId));
     const favourite = favouritePick(req, userUUID, config, catalog.type, serverId, String(parentId));
     const resumable = await resumablePick(req, userUUID, config, catalog.type, serverId, String(parentId));
-    const walkedTypes = includeItemTypes && !typesNarrowNothing(catalog, String(includeItemTypes)) ? String(includeItemTypes) : undefined;
+    const narrows = includeItemTypes && (!typesNarrowNothing(catalog, String(includeItemTypes)) || await holdsFilmsAndShows(userUUID, catalog, extras, profileTags(config)));
+    const walkedTypes = narrows ? String(includeItemTypes) : undefined;
     const window = await fetchWindow(
       userUUID,
       catalog,
@@ -1866,15 +2005,18 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     if (!descriptor || (descriptor.k !== 'movie' && descriptor.k !== 'episode')) return [];
     const stremioId = stremioIdFor(descriptor);
     if (!stremioId) return [];
-    const original = originalAudioFor(req, descriptor).catch(() => null);
-    return resolveSourcesFor(req, descriptor.k === 'movie' ? 'movie' : 'series', stremioId, runtimeTicks, { live: false, refresh, support, original });
+    const tracks = trackChoiceFor(req, descriptor);
+    return resolveSourcesFor(req, descriptor.k === 'movie' ? 'movie' : 'series', stremioId, runtimeTicks, { live: false, refresh, support, tracks });
   };
 
-  const originalAudioFor = async (req: any, descriptor: any): Promise<string | null> => {
-    const wanted = await audioLanguagesFor(req.params.userUUID, req.jellyfin?.profileId ?? null, req.jellyfin?.config);
-    if (!wanted.some(isOriginalLanguage)) return null;
-    const meta = await fetchMeta(req.params.userUUID, descriptor.k === 'movie' ? 'movie' : 'series', descriptor.i);
-    return meta ? originalLanguage(meta) : null;
+  const trackPreferences = (req: any): Promise<TrackPreferences> =>
+    trackPreferencesFor(req.params.userUUID, req.jellyfin?.profileId ?? null, req.jellyfin?.config);
+
+  const trackChoiceFor = async (req: any, descriptor: any): Promise<TrackChoice> => {
+    const preferences = await trackPreferences(req);
+    if (!usesOriginalLanguage(preferences)) return { preferences, original: null };
+    const meta = await fetchMeta(req.params.userUUID, descriptor.k === 'movie' ? 'movie' : 'series', descriptor.i).catch(() => null);
+    return { preferences, original: meta ? originalLanguage(meta) : null };
   };
 
   const resolveSourcesFor = async (
@@ -1882,7 +2024,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     stremioType: string,
     stremioId: string,
     runtimeTicks: number | null,
-    { live, cache = !live, refresh = false, support = {}, original }: { live: boolean; cache?: boolean; refresh?: boolean; support?: PlaySupport; original?: Promise<string | null> }
+    { live, cache = !live, refresh = false, support = {}, tracks }: { live: boolean; cache?: boolean; refresh?: boolean; support?: PlaySupport; tracks?: Promise<TrackChoice> }
   ): Promise<any[]> => {
     const config = await loadConfig(req);
     const base = normaliseStreamBase(config?.jellyfinStreamUrl || '');
@@ -1903,7 +2045,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         return fetched.streams;
       }));
 
-    const originalAudio = original ? await original : null;
+    const choice = await tracks;
     const seen = new Set<string>();
     const sources: any[] = [];
     const notices: any[] = [];
@@ -1929,8 +2071,8 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
         seen.add(playable.id);
         if (!playable.torrent && !playable.usenet) rememberIssued(playable.id, playable.url, playable.durationMs);
       }
-      const source = mediaSourceFor(playable, runtimeTicks, { live, channel: !cache });
-      if (originalAudio) defaultToOriginalAudio(source, playable, originalAudio);
+      const source = mediaSourceFor(playable, runtimeTicks, { live, channel: !cache, original: choice?.original });
+      if (choice) source.DefaultAudioStreamIndex = defaultAudioIndex(source.MediaStreams, choice.preferences, choice.original);
       if (playable.needs) limitedSources.add(source);
       sources.push(source);
     }
@@ -2037,7 +2179,11 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const client = clientInfo(req).client;
     const config = await loadConfig(req);
     const base = normaliseStreamBase(config?.jellyfinStreamUrl || '');
-    let preferred: PreferredLanguages | undefined;
+    const preferences = await trackPreferences(req);
+    const preferred: PreferredLanguages = {
+      languages: preferences.subtitleLanguages,
+      perLanguage: envInt('JELLYFIN_SUBTITLES_PER_PREFERRED_LANGUAGE', 10, 1),
+    };
 
     for (const source of sources) {
       const file = fileFor(source);
@@ -2058,11 +2204,6 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
 
       // A subtitle addon answers with dozens of files per language; a menu wants a few of each,
       // and more of the languages the profile reads.
-      preferred ??= {
-        languages: (await subtitleLanguagesFor(userUUID, req.jellyfin?.profileId ?? null, req.jellyfin?.config))
-          .map((code) => subtitleLanguage(code, languageCode)),
-        perLanguage: envInt('JELLYFIN_SUBTITLES_PER_PREFERRED_LANGUAGE', 10, 1),
-      };
       const kept = pickStreamFirst(
         tracks.map((track) => {
           const language = subtitleLanguage(track.lang, languageCode, track.langCode);
@@ -2105,6 +2246,9 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       });
       source.MediaStreams = streams;
       rememberOffered(subtitleKey(userUUID, itemId, source.Id), kept, start);
+    }
+    for (const source of sources) {
+      if (source.Type !== 'Placeholder') source.DefaultSubtitleStreamIndex = defaultSubtitleIndex(source.MediaStreams, source.DefaultAudioStreamIndex, preferences);
     }
   };
 
@@ -2258,7 +2402,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       res.json({ MediaSources: [], PlaySessionId: randomUUID(), ErrorCode: 'NoCompatibleStream' });
       return;
     }
-    res.json({ MediaSources: sources, PlaySessionId: randomUUID() });
+    res.json({ MediaSources: sources, PlaySessionId: issuePlaySession(req, itemId) });
   };
 
   const streamLive = async (req: any, res: any, rawId: string, descriptor: any) => {
@@ -2336,6 +2480,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       const picked = withIds.filter((s: any) => normaliseJellyfinId(s.Id) === normaliseJellyfinId(requested));
       if (picked.length) sources = picked;
     }
+    if (descriptor.k === 'movie') noteFilmVersion(req, itemId, sources !== withIds ? sources[0].Id : null);
 
     if (!sources.length) {
       res.json({ MediaSources: [], PlaySessionId: randomUUID(), ErrorCode: 'NoCompatibleStream' });
@@ -2354,7 +2499,13 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       profile: req.body?.DeviceProfile,
       addonFor: req.body?.SkipSubtitles === true ? null : sources[0].Id,
     });
-    res.json({ MediaSources: sources, PlaySessionId: randomUUID() });
+    res.json({ MediaSources: sources, PlaySessionId: issuePlaySession(req, itemId, sources) });
+  };
+
+  const sendSubtitle = (res: any, converted: NonNullable<Awaited<ReturnType<typeof subtitleBody>>>): void => {
+    res.set('Content-Type', converted.contentType);
+    res.set('Cache-Control', converted.cacheable === false ? 'no-store' : 'private, max-age=3600');
+    res.send(converted.body);
   };
 
   const subtitleHandler = async (req: any, res: any) => {
@@ -2393,18 +2544,10 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       res.status(502).end();
       return;
     }
-    res.set('Content-Type', converted.contentType);
-    res.set('Cache-Control', 'private, max-age=3600');
-    res.send(converted.body);
+    sendSubtitle(res, converted);
   };
 
-  router.get(
-    [
-      '/Videos/:itemId/:mediaSourceId/Subtitles/:index/Stream.:format',
-      '/Videos/:itemId/:mediaSourceId/Subtitles/:index/:start/Stream.:format',
-    ],
-    subtitleHandler
-  );
+  router.get(SUBTITLE_PATHS, subtitleHandler);
 
   router.post('/Items/:itemId/ChooseFile', async (req: any, res: any) => {
     const files = Array.isArray(req.body?.Files) ? req.body.Files : null;
@@ -2460,7 +2603,9 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     // A source the client already holds is sent to the URL it was issued with.
     // The stream addon's URL stands on its own, so nothing is resolved again: a
     // fresh search can come back without the file, and did, mid-playback.
-    if (wantedId && wantedId !== normaliseJellyfinId(itemId)) {
+    // Pins are kept for every title at once, so a play session reaches only those it was given.
+    const pinsReached = req.jellyfin.playSession?.sourceIds.includes(wantedId) ?? true;
+    if (wantedId && wantedId !== normaliseJellyfinId(itemId) && pinsReached) {
       const pinned = await recallIssued(wantedId);
       if (pinned) {
         const ms = await recallDuration(wantedId).catch(() => null);
@@ -2499,17 +2644,33 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     res.redirect(302, chosen.Path);
   };
 
-  router.get(
-    [
-      '/Videos/:itemId/stream',
-      '/Videos/:itemId/stream.:ext',
-      '/Videos/:itemId/stream/:filename',
-      '/Videos/:itemId/original',
-      '/Videos/:itemId/original.:ext',
-      '/Items/:itemId/Download',
-    ],
-    videoStreamHandler
-  );
+  registerIntros(router, {
+    loadConfig,
+    isPlayableFilm: async (req, rawId) => {
+      const { descriptor } = await unwrapMarker(rawId);
+      return descriptor?.k === 'movie' && !(await aboveCap(req, descriptor)) && !(await outsideViewingHours(req));
+    },
+    filmVersions: async (req, rawId) => {
+      const { itemId, descriptor } = await unwrapMarker(rawId);
+      const sources = await groupOrdered(req, itemId, await resolveMediaSources(req, descriptor, null));
+      // Tags are held by release id, which the default version trades for the film's.
+      const tags = sources.map((source) => visualTagsOf(String(source.Id ?? '')));
+      return (await withDefaultSourceId(sources, itemId, req)).map((source, index) => ({ source, visualTags: tags[index] }));
+    },
+    serverIdFor,
+  });
+
+  registerThemeSongs(router, {
+    loadConfig,
+    titleOf: async (req, rawId) => {
+      const { descriptor } = await unwrapMarker(rawId);
+      const titled = descriptor && ['movie', 'series', 'season', 'episode'].includes(descriptor.k);
+      return titled && !(await aboveCap(req, descriptor)) ? descriptor : null;
+    },
+    serverIdFor,
+  });
+
+  router.get(VIDEO_PATHS, videoStreamHandler);
 
   router.get('/Items/:itemId/PlaybackInfo', playbackHandler);
   router.post('/Items/:itemId/PlaybackInfo', playbackHandler);
@@ -2741,7 +2902,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     return (found ?? []).map((title: any) => {
       const item = metaToBaseItem({ id: title.imdbId, type: title.kind, name: title.title, releaseInfo: title.year ? String(title.year) : undefined }, title.kind, serverId, null);
       const poster = `https://images.metahub.space/poster/medium/${title.imdbId}/img`;
-      rememberArt(poster);
+      void rememberListedArt(serverId, String(item.Id), poster);
       item.ImageTags = { ...item.ImageTags, Primary: imageTag(poster) };
       return item;
     });
@@ -2951,7 +3112,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const config = (await loadConfig(req).catch(() => null)) ?? {};
 
     const known = await recallImages(scope, itemId);
-    if (known) return known;
+    if (hasArt(known)) return known;
 
     const descriptor = await decodeJellyfinId(itemId);
     if (!descriptor) return undefined;
@@ -3062,7 +3223,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       : kind === 'thumb' ? images?.thumb
       : undefined;
     const named = tag ? artTag(tag) : '';
-    if (named && (!url || imageTag(url) !== named)) {
+    if (named && (!url || imageTag(url) !== named) && followsTag(images, named)) {
       url = (await recallArt(named)) ?? url;
     }
 
@@ -3531,7 +3692,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const shown = new Set<string>();
     const distinct = items.filter((item) => !shown.has(item.Id) && shown.add(item.Id));
     const shelf = distinct.filter(keepsUnderProfileCap(config));
-    res.json(itemList(shelf, rows.length, startIndex));
+    res.json(itemList(await withRowArt(shelf, config, serverId), rows.length, startIndex));
     warmSeriesMetas(req, userUUID, shelf);
   }
   router.get(['/UserItems/Resume', '/Users/:userId/Items/Resume'], resumeHandler);
@@ -3657,7 +3818,8 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       shelfKey,
     });
     const page = found.slice(startIndex, startIndex + limit);
-    res.json(itemList(page, found.length, startIndex));
+    // A show's own page keeps its episode's picture.
+    res.json(itemList(series ? page : await withRowArt(page, config, serverIdFor(userUUID)), found.length, startIndex));
     warmSeriesMetas(req, userUUID, page);
   });
 
@@ -4078,7 +4240,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     const items: any[] = [];
     const seen = new Set<string>();
     for (const catalog of shelves) {
-      const window = await fetchWindow(userUUID, catalog, 0, cap, {}, undefined, profileTags(config)).catch(() => ({ items: [] as any[] }));
+      const window = await fetchWindow(userUUID, { ...catalog, unreleased: true }, 0, cap, {}, undefined, profileTags(config)).catch(() => ({ items: [] as any[] }));
       for (const meta of window.items) {
         const item = metaToBaseItem(meta, serverWatchlistMediaType(catalog.id), serverId, null);
         if (seen.has(String(meta.id)) || (wanted && !wanted.has(item.Type))) continue;
@@ -4109,15 +4271,17 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     return home ?? NaN;
   };
 
-  /** Watchlisted films, from every watchlist, whose release date passes `keep`. */
-  const watchlistFilms = async (userUUID: string, config: any, keep: (at: number) => boolean, seen: Set<string> = new Set()): Promise<any[]> => {
+  /** Watchlisted films, from every watchlist, whose release date passes `keep`. `listed` gathers every film read, kept or not. */
+  const watchlistFilms = async (userUUID: string, config: any, keep: (at: number) => boolean, seen: Set<string> = new Set(), listed: Set<string> = new Set()): Promise<any[]> => {
     const serverId = serverIdFor(userUUID);
     const filmLimit = envInt('JELLYFIN_UPCOMING_WATCHLIST_LIMIT', 100, 1);
     const byHome = datesFilmsByHomeRelease(config);
     const films: any[] = [];
     const addFilm = async (meta: any, type: string) => {
       const item = metaToBaseItem(meta, type, serverId, null);
-      if (item.Type !== 'Movie' || seen.has(item.Id)) return;
+      if (item.Type !== 'Movie') return;
+      for (const key of filmKeys(meta)) listed.add(key);
+      if (seen.has(item.Id)) return;
       const at = await filmOutAt(userUUID, meta, Date.parse(item?.PremiereDate || ''), byHome);
       if (!keep(at) || seen.has(item.Id)) return;
       if (keepsAnimeOnly(config) && !isAnimeTitle(String(meta.id), 'movie')) return;
@@ -4129,15 +4293,15 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       (catalog: any) => /\.watchlist\b/.test(catalog.id) && (collectionTypeFor(catalog.type) === 'movies' || catalog.type === 'all')
     );
     await mapWithConcurrency(watchlists, 2, async (catalog: any) => {
-      const window = await fetchWindow(userUUID, catalog, 0, filmLimit, {}, undefined, profileTags(config))
+      const window = await fetchWindow(userUUID, { ...catalog, unreleased: true }, 0, filmLimit, {}, undefined, profileTags(config))
         .catch(() => ({ items: [] as any[], hasMore: false }));
       const listedFilms = catalog.type === 'all' ? window.items.filter((meta: any) => meta?.type === 'movie') : window.items;
       await mapWithConcurrency(listedFilms, shelfConcurrency(), (meta: any) => addFilm(meta, catalog.type === 'all' ? 'movie' : catalog.type));
     });
-    const listed = (await watchlistEntries(userUUID, config, filmLimit).catch(() => ({ entries: [] as any[] }))).entries
+    const saved = (await watchlistEntries(userUUID, config, filmLimit).catch(() => ({ entries: [] as any[] }))).entries
       .filter((entry: any) => entryItemType(entry) === 'Movie')
       .slice(0, filmLimit);
-    await mapWithConcurrency(listed, shelfConcurrency(), async (entry: any) => {
+    await mapWithConcurrency(saved, shelfConcurrency(), async (entry: any) => {
       const meta = await fetchMeta(userUUID, 'movie', entry.metaId).catch(() => null);
       if (meta) await addFilm(meta, 'movie');
     });
@@ -4147,12 +4311,13 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
   const heldCalendar = async (userUUID: string, config: any, from: number, to: number, withFilms = false): Promise<any[]> => {
     const digest = (await watchedSnapshot(userUUID, config)).fingerprint;
     const blockMs = envInt('JELLYFIN_CALENDAR_BLOCK_DAYS', 120, 7) * 24 * 60 * 60 * 1000;
+    const popular = withFilms ? popularReleasesKey(config) : '';
     const starts: number[] = [];
     for (let start = Math.floor(from / blockMs) * blockMs; start <= to; start += blockMs) starts.push(start);
     let whole: Promise<any[]> | null = null;
     const span = () => (whole ??= buildCalendar(userUUID, config, starts[0], starts[starts.length - 1] + blockMs - 1, withFilms));
     const blocks = await Promise.all(starts.map((start) => {
-      const memoKey = `${userUUID}:${profileKey(config)}:calendar:${start}:${blockMs}:${digest}${withFilms ? (datesFilmsByHomeRelease(config) ? ':films-home' : ':films') : ''}`;
+      const memoKey = `${userUUID}:${profileKey(config)}:calendar:${start}:${blockMs}:${digest}${withFilms ? (datesFilmsByHomeRelease(config) ? ':films-home' : ':films') : ''}${popular}`;
       const inBlock = (item: any) => {
         const at = Date.parse(item?.PremiereDate || '');
         return at >= start && at < start + blockMs;
@@ -4160,10 +4325,11 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       return memoNextUp(userUUID, memoKey, async () => (await span()).filter(inBlock), (built) =>
         built.length === 0 ? Date.now() + envInt('JELLYFIN_CALENDAR_EMPTY_TTL', 30, 1) * 1000 : null);
     }));
-    return blocks.flat().filter((item) => {
+    const inRange = blocks.flat().filter((item) => {
       const at = Date.parse(item?.PremiereDate || '');
       return at >= from && at <= to;
     });
+    return popular ? oneDatePerFilm(inRange) : inRange;
   };
   calendarReader = heldCalendar;
 
@@ -4251,7 +4417,11 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       seenEpisodes.add(episode.Id);
       dated.push(episode);
     }
-    if (withFilms) dated.push(...(await watchlistFilms(userUUID, config, (at) => Number.isFinite(at) && at >= from && at <= to)));
+    if (withFilms) {
+      const listed = new Set<string>();
+      dated.push(...(await watchlistFilms(userUUID, config, (at) => Number.isFinite(at) && at >= from && at <= to, undefined, listed)));
+      dated.push(...(await popularReleases(userUUID, config, serverId, from, to, listed)));
+    }
 
     await applyWatchedState(dated, snapshot, userUUID, profile);
     return dated
@@ -4764,7 +4934,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
       const key = profileKey(scoped);
       if (keys.has(key)) continue;
       keys.add(key);
-      scopes.push({ key, profile: profileById(stored, userUUID, entry.id), config: scoped });
+      scopes.push({ key, profile: entry, config: scoped });
     }
     return scopes;
   };
@@ -4891,10 +5061,8 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
 
   // Home rows, sort choices and the like live here per user and client.
   const prefsClient = (req: any): string => String(req.query.client ?? req.query.Client ?? '');
-  const prefsScope = async (req: any): Promise<[string, string]> => {
-    const config = await loadConfig(req);
-    return [req.params.userUUID, typeof config?.jellyfinProfileId === 'string' ? config.jellyfinProfileId : ''];
-  };
+  const prefsScope = async (req: any): Promise<[string, string]> =>
+    [req.params.userUUID, settingsProfile(req, await loadConfig(req), req.query.userId ?? req.query.UserId)];
 
   router.get('/DisplayPreferences/:id', async (req: any, res: any) => {
     const [userUUID, profile] = await prefsScope(req);
@@ -4918,6 +5086,7 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
 
   router.post('/DisplayPreferences/:id', async (req: any, res: any) => {
     const [userUUID, profile] = await prefsScope(req);
+    if (refusedEveryones(req, res, profile)) return;
     if (req.body && typeof req.body === 'object') {
       await database.savePreferences(userUUID, profile, String(req.params.id), prefsClient(req), req.body).catch((error: any) =>
         logger.debug(`Preferences save failed: ${error?.message || error}`)
@@ -4930,7 +5099,11 @@ export function createJellyfinRouter(options: { loginRateLimit?: any } = {}): an
     res.json([{ Name: 'English', Value: 'en-US' }]);
   });
 
-  router.get(['/Localization/Cultures', '/Localization/Countries', '/Localization/ParentalRatings'], (_req: any, res: any) => {
+  router.get('/Localization/Cultures', (_req: any, res: any) => {
+    res.json(CULTURES);
+  });
+
+  router.get(['/Localization/Countries', '/Localization/ParentalRatings'], (_req: any, res: any) => {
     res.json([]);
   });
 
@@ -5183,6 +5356,10 @@ export function register(addon: any, options: { loginRateLimit?: any; enabled?: 
 
     const config = verified ?? (await database.getUserConfig(userUUID).catch(() => null));
     const profile = profileById(config, userUUID, typeof req.body?.profile === 'string' ? req.body.profile : null);
+    if (!profile) {
+      res.status(404).json({ error: 'Save the configuration first, so this user exists on the server' });
+      return;
+    }
     const request = await authorizeQuickConnect(userUUID, String(req.body?.code ?? ''), profile.id);
     if (!request) {
       res.status(404).json({ error: 'No device is waiting with that code. Codes expire after a few minutes.' });
@@ -5191,6 +5368,38 @@ export function register(addon: any, options: { loginRateLimit?: any; enabled?: 
 
     res.json({ approved: true, device: request.deviceName, app: request.appName, profile: profile.name });
   });
+
+  const answered = (work: (req: any) => Promise<{ status: number; body: any }>) => async (req: any, res: any) => {
+    try {
+      const { status, body } = await work(req);
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(status).json(body);
+    } catch (error: any) {
+      logger.error(`Own sign-in request failed: ${error?.message || error}`);
+      res.status(500).json({ error: 'That did not work. Try again in a moment.' });
+    }
+  };
+
+  // Each person's own sign-in, managed by whoever holds the configuration.
+  const held = (work: (userUUID: string, config: any, person: unknown) => Promise<{ status: number; body: any }>) => answered(async (req) => {
+    const userUUID = String(req.params.userUUID);
+    const access = await require('../configAccess').resolveConfigAccess(req, userUUID, typeof req.body?.password === 'string' ? req.body.password : null);
+    return access ? work(userUUID, access.config, req.body?.person) : { status: 401, body: { error: 'Sign in or enter the configuration password to manage sign-ins' } };
+  });
+  addon.post('/api/jellyfin/:userUUID/sign-ins', gate, approveRateLimit, held(async (userUUID) => ({ status: 200, body: await ownSignIns(userUUID) })));
+  addon.post('/api/jellyfin/:userUUID/sign-ins/invite', gate, approveRateLimit, held(invitePerson));
+  addon.post('/api/jellyfin/:userUUID/sign-ins/cancel', gate, approveRateLimit, held((userUUID, _config, person) => cancelInvite(userUUID, person)));
+  addon.post('/api/jellyfin/:userUUID/sign-ins/remove', gate, approveRateLimit, held((userUUID, _config, person) => removeOwnSignIn(userUUID, person)));
+
+  addon.post('/api/jellyfin/:userUUID/theme-index', gate, ownPageAddressLimit, answered(async (req) => {
+    const access = await require('../configAccess').resolveConfigAccess(req, String(req.params.userUUID), typeof req.body?.password === 'string' ? req.body.password : null);
+    return access ? { status: 200, body: await checkIndex(req.body?.url) } : { status: 401, body: { error: 'Sign in or enter the configuration password to check this link' } };
+  }));
+
+  // The person's side, opened by the link's secret or their own password.
+  addon.post('/api/join/:slug/open', gate, ownPageAddressLimit, answered((req) => openJoin(req.params.slug, req.body, clientAddress(req))));
+  addon.post('/api/join/:slug/password', gate, ownPageAddressLimit, answered((req) => choosePassword(req.params.slug, req.body)));
+  addon.post('/api/join/:slug/approve', gate, ownPageAddressLimit, answered((req) => approveOwnDevice(req.params.slug, req.body, clientAddress(req))));
 
   addon.post('/api/jellyfin/:userUUID/played-thresholds', gate, approveRateLimit, async (req: any, res: any) => {
     const userUUID = String(req.params.userUUID);
@@ -5233,7 +5442,7 @@ export function register(addon: any, options: { loginRateLimit?: any; enabled?: 
     const config = verified ?? (await database.getUserConfig(userUUID).catch(() => null));
     const wanted = typeof req.body?.profile === 'string' && req.body.profile ? req.body.profile : null;
     const profile = profileById(config, userUUID, wanted);
-    if (wanted && profile.id !== wanted) {
+    if (!profile) {
       res.status(404).json({ error: 'Save the configuration first, so this user exists on the server' });
       return;
     }
@@ -5254,6 +5463,10 @@ export function register(addon: any, options: { loginRateLimit?: any; enabled?: 
 
     const config = verified ?? (await database.getUserConfig(userUUID).catch(() => null));
     const requested = typeof req.body?.profile === 'string' && req.body.profile ? req.body.profile : null;
+    if (!profileById(config, userUUID, requested)) {
+      res.status(404).json({ error: 'Save the configuration first, so this user exists on the server' });
+      return;
+    }
     const scoped = scopeConfigToProfile(config, userUUID, requested);
     const { forgetImported } = require('./playstateSync');
     const removed = await forgetImported(userUUID, profileKey(scoped));
@@ -5279,6 +5492,10 @@ export function register(addon: any, options: { loginRateLimit?: any; enabled?: 
     }
     const config = verified ?? (await database.getUserConfig(userUUID).catch(() => null));
     const requested = typeof req.body?.profile === 'string' && req.body.profile ? req.body.profile : null;
+    if (!profileById(config, userUUID, requested)) {
+      res.status(404).json({ error: 'Save the configuration first, so this user exists on the server' });
+      return;
+    }
     const scoped = scopeConfigToProfile(config, userUUID, requested);
     const { importWatchlist } = require('./watchlist');
     const result = await importWatchlist(userUUID, scoped, services);

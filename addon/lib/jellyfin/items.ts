@@ -5,6 +5,7 @@ import { createHash } from 'crypto';
 import { countryName } from '../metaDetails';
 import { imageTag, wideTag } from './imageTags';
 import { LRUCache } from 'lru-cache';
+import type { ListedTotal } from '../catalogPagination';
 import { envInt } from '../../utils/envNumber';
 import { encodeJellyfinId, jellyfinIdQueued, parseStremioId } from './ids';
 import { isLiveJellyfinId, normaliseJellyfinId } from './idsCodec';
@@ -16,6 +17,8 @@ import redis from '../redisClient';
 import type { CatalogRef } from './views';
 import { viewerAccountOwner, viewerMarksUnaired, viewerProfile, viewerReadsExtensions, viewerWantsPeople } from './viewer';
 import { SERVER_WATCHLIST_PREFIX } from '../serverWatchlist';
+import { stampOf } from '../handpicked/store';
+import { isHandpickedCatalog } from '../handpicked/types';
 import { isLandscapeCatalogConfig } from '../../utils/catalogPosterShape';
 import { configCatalogFor } from '../collectionBuilder/homeOrder';
 import { shuffleMetas } from '../../utils/mergedCatalog';
@@ -29,6 +32,28 @@ export interface ItemImages {
   backdrop?: string;
   logo?: string;
   thumb?: string;
+  /** Tags this item has been listed with under this configuration's art. */
+  served?: string[];
+}
+
+const SERVED_TAGS_MAX = 12;
+
+/** Both lists as one, the latest last, which is the end kept when there are too many. */
+function joinTags(older: string[], newer: string[]): string[] {
+  const latest = new Set(newer);
+  return [...new Set(older.filter((tag) => !latest.has(tag))), ...latest].slice(-SERVED_TAGS_MAX);
+}
+
+function servedTags(held: ItemImages | undefined, urls: Array<string | undefined>): string[] {
+  return joinTags(held?.served ?? [], urls.filter((url): url is string => Boolean(url)).map(imageTag));
+}
+
+/**
+ * Whether a tag may be followed for this item. Art stored before tags were
+ * recorded cannot tell, so it follows any tag as it always did.
+ */
+export function followsTag(images: ItemImages | undefined, tag: string): boolean {
+  return !images?.served || images.served.includes(tag);
 }
 
 const imageCache = new LRUCache<string, ItemImages>({
@@ -68,6 +93,10 @@ const ART_SCOPE_SKIPPED = new Set([
   'jellyfinUserPin',
   'jellyfinUserLiveTv',
   'jellyfinAppPassword',
+  'jellyfinContinueWatchingArt',
+  'jellyfinPopularReleases',
+  'jellyfinThemeSongs',
+  'jellyfinThemeSongsIndex',
   'playbackReporting',
   'jellyfinScrobbling',
   'stremioScrobbling',
@@ -106,7 +135,8 @@ export function noteArtScope(serverId: string, config: any): void {
 }
 
 const artScope = (serverId: string): string => artScopes.get(serverId) ?? serverId;
-const imageHash = (scope: string): string => `jf:img:${artScope(scope)}`;
+const IMAGE_HASH_PREFIX = 'jf:img:';
+const imageHash = (scope: string): string => `${IMAGE_HASH_PREFIX}${artScope(scope)}`;
 const artHash = (tag: string): string => `jf:img:tag:all:${tag.slice(0, 2)}`;
 
 const artByTag = new LRUCache<string, string>({
@@ -122,6 +152,9 @@ function imageTtl(): number {
 // A listing remembers art item by item, so the writes are held back and sent
 // as one command per scope rather than five per item.
 const pendingImages = new Map<string, Map<string, string>>();
+// Art remembered while memory held none for its item: the tags already stored for it are added before it is written.
+const unjoined = new WeakSet<ItemImages>();
+const pendingJoins = new Map<string, Map<string, ItemImages>>();
 let imageFlushTimer: NodeJS.Timeout | null = null;
 const IMAGE_FIELDS_PER_COMMAND = 500;
 
@@ -134,6 +167,30 @@ function scheduleImageFlush(): void {
   imageFlushTimer.unref?.();
 }
 
+async function joinStoredTags(joins: Map<string, Map<string, ItemImages>>, batches: Map<string, Map<string, string>>): Promise<void> {
+  for (const [hash, records] of joins) {
+    const entries = [...records];
+    for (let at = 0; at < entries.length; at += IMAGE_FIELDS_PER_COMMAND) {
+      const slice = entries.slice(at, at + IMAGE_FIELDS_PER_COMMAND);
+      const stored: Array<string | null> = await redis.hmget(hash, ...slice.map(([field]) => field));
+      slice.forEach(([field, images], index) => {
+        let older: string[] = [];
+        try {
+          const served = stored[index] ? JSON.parse(stored[index] as string).served : null;
+          if (Array.isArray(served)) older = served.map(String);
+        } catch {
+          older = [];
+        }
+        const joined: ItemImages = { ...images, served: joinTags(older, images.served ?? []) };
+        batches.get(hash)?.set(field, JSON.stringify(joined));
+        const key = `${hash.slice(IMAGE_HASH_PREFIX.length)}|${field}`;
+        const cache = imagesOf(field);
+        if (cache.peek(key) === images) cache.set(key, joined);
+      });
+    }
+  }
+}
+
 export async function flushRememberedImages(): Promise<void> {
   if (imageFlushTimer) {
     clearTimeout(imageFlushTimer);
@@ -141,8 +198,11 @@ export async function flushRememberedImages(): Promise<void> {
   }
   if (!redis || pendingImages.size === 0) return;
 
-  const batches = [...pendingImages.entries()];
+  const batches = new Map(pendingImages);
   pendingImages.clear();
+  const joins = new Map(pendingJoins);
+  pendingJoins.clear();
+  await joinStoredTags(joins, batches).catch(() => undefined);
 
   const ttl = imageTtl();
   // One hash per scope rather than a key per item: a key each grew to six
@@ -188,16 +248,56 @@ export function rememberImages(scope: string, itemId: string, images: ItemImages
   const key = imageKey(scope, itemId);
   const cache = imagesOf(itemId);
   const held = cache.get(key);
-  if (held && held.primary === images.primary && held.backdrop === images.backdrop && held.logo === images.logo && held.thumb === images.thumb) return;
+  if (held?.served && held.primary === images.primary && held.backdrop === images.backdrop && held.logo === images.logo && held.thumb === images.thumb) return;
 
   rememberArt(images.primary);
   rememberArt(images.backdrop);
   rememberArt(images.logo);
   rememberArt(images.thumb);
 
-  cache.set(key, images);
+  const stored: ItemImages = {
+    primary: images.primary,
+    backdrop: images.backdrop,
+    logo: images.logo,
+    thumb: images.thumb,
+    served: servedTags(held, [images.primary, images.backdrop, images.logo, images.thumb]),
+  };
+  if (!held || unjoined.has(held)) unjoined.add(stored);
+  storeImages(scope, itemId, key, stored);
+}
 
-  if (redis) queueImageWrite(imageHash(scope), imageField(itemId), JSON.stringify(images));
+function storeImages(scope: string, itemId: string, key: string, images: ItemImages): void {
+  imagesOf(itemId).set(key, images);
+  if (!redis) return;
+  const hash = imageHash(scope);
+  const field = imageField(itemId);
+  if (unjoined.has(images)) {
+    const joins = pendingJoins.get(hash) ?? new Map<string, ItemImages>();
+    joins.set(field, images);
+    pendingJoins.set(hash, joins);
+  } else {
+    pendingJoins.get(hash)?.delete(field);
+  }
+  queueImageWrite(hash, field, JSON.stringify(images));
+}
+
+/** Art an item is listed with that is not its own, such as a search source's poster. */
+export async function rememberListedArt(scope: string, itemId: string, url: string): Promise<void> {
+  rememberArt(url);
+  await rememberListedTag(scope, itemId, imageTag(url));
+}
+
+/** The same for art another item already remembers, such as a show's landscape on its episode. */
+export async function rememberListedTag(scope: string, itemId: string, tag: string): Promise<void> {
+  const held = await recallImages(scope, itemId);
+  if (held?.served?.includes(tag)) return;
+  const listed: ItemImages = { ...held, served: joinTags(held?.served ?? [], [tag]) };
+  if (held && unjoined.has(held)) unjoined.add(listed);
+  storeImages(scope, itemId, imageKey(scope, itemId), listed);
+}
+
+export function hasArt(images: ItemImages | undefined): images is ItemImages {
+  return Boolean(images && (images.primary || images.backdrop || images.logo || images.thumb));
 }
 
 export async function recallArt(tag: string): Promise<string | undefined> {
@@ -257,7 +357,8 @@ export async function fetchCatalogPage(
   type: string,
   catalogId: string,
   extras: Record<string, string> = {},
-  tags: string[] = []
+  tags: string[] = [],
+  unreleased = false
 ): Promise<any[] | null> {
   const parts = Object.entries(extras)
     .filter(([, v]) => v !== undefined && v !== null && v !== '')
@@ -276,6 +377,7 @@ export async function fetchCatalogPage(
       userUUID, type, id: catalogId, forJellyfin: '1',
       ...(parts.length ? { extra: decodeParam(parts.join('&')) } : {}),
       ...(owner ? { accountOwner: owner } : {}),
+      ...(unreleased ? { unreleased: '1' } : {}),
     };
     const reply = await invokeRoute('catalog', url, params, routeTimeout());
     if (reply.status < 200 || reply.status >= 300) {
@@ -288,8 +390,10 @@ export async function fetchCatalogPage(
     if (typeof body?.rawLength === 'number') rawLengths.set(metas, body.rawLength);
     if (typeof body?.pageSize === 'number' && body.pageSize > 0) pageSizes.set(metas, body.pageSize);
     if (typeof body?.listed === 'number' && Number.isFinite(body.listed) && body.listed >= 0) listedCounts.set(metas, Math.floor(body.listed));
+    else if (body?.listed && typeof body.listed === 'object') listedCounts.set(metas, body.listed);
     if (body?.served === true) servedPages.add(metas);
     if (body?.randomize === true) randomizedPages.add(metas);
+    if (body?.partial === true) partialPages.add(metas);
     return metas;
   } catch (error: any) {
     failedPages.set(memo, true);
@@ -301,9 +405,11 @@ export async function fetchCatalogPage(
 const rawLengths = new WeakMap<any[], number>();
 const pageSizes = new WeakMap<any[], number>();
 // What the source said the whole list holds, on the pages that came with a count.
-const listedCounts = new WeakMap<any[], number>();
+const listedCounts = new WeakMap<any[], ListedTotal>();
 const servedPages = new WeakSet<any[]>();
 const randomizedPages = new WeakSet<any[]>();
+// Pages of a list its source is still reading, whose end is not yet the list's end.
+const partialPages = new WeakSet<any[]>();
 const servedCatalogs = new LRUCache<string, true>({
   max: envInt('JELLYFIN_PAGE_LENGTH_CACHE_MAX', 2000, 1),
   ttl: envInt('JELLYFIN_CATALOG_LENGTH_TTL', 3600, 60) * 1000,
@@ -369,6 +475,10 @@ const isRecommendationRow = (catalog: CatalogRef): boolean => catalog.id.startsW
 const rowViewer = (userUUID: string): string => (viewerProfile() ? `${userUUID}#${viewerProfile()}` : userUUID);
 
 async function readRowGeneration(userUUID: string, catalogs: CatalogRef[]): Promise<void> {
+  if (catalogs.some((catalog) => isHandpickedCatalog(catalog.id))) {
+    const lists = stampOf(userUUID);
+    rowGenerations.set(lists, await require('../../utils/recommendations/refresh').rowStamp(lists).catch(() => ''));
+  }
   if (!catalogs.some(isRecommendationRow)) return;
   const viewer = rowViewer(userUUID);
   const stamp = await require('../../utils/recommendations/refresh').rowStamp(viewer).catch(() => '');
@@ -378,9 +488,10 @@ async function readRowGeneration(userUUID: string, catalogs: CatalogRef[]): Prom
 function lengthKeyFor(userUUID: string, catalog: CatalogRef, extras: Record<string, string>, tags: string[], keepKey = ''): string {
   const owner = viewerAccountOwner();
   const row = isRecommendationRow(catalog);
-  const viewer = catalog.id.startsWith(SERVER_WATCHLIST_PREFIX) || row ? viewerProfile() : '';
-  const generation = row ? rowGenerations.get(rowViewer(userUUID)) : '';
-  return `${userUUID}|${catalog.type}|${catalog.id}|${extras.genre ?? ''}|${extras.search ?? ''}|${tags.join(',')}|${keepKey}${owner ? `|@${owner}` : ''}${viewer ? `|#${viewer}` : ''}${generation ? `|g${generation}` : ''}`;
+  const picked = isHandpickedCatalog(catalog.id);
+  const viewer = catalog.id.startsWith(SERVER_WATCHLIST_PREFIX) || row || picked ? viewerProfile() : '';
+  const generation = row ? rowGenerations.get(rowViewer(userUUID)) : picked ? rowGenerations.get(stampOf(userUUID)) : '';
+  return `${userUUID}|${catalog.type}|${catalog.id}|${extras.genre ?? ''}|${extras.search ?? ''}|${tags.join(',')}|${keepKey}${owner ? `|@${owner}` : ''}${viewer ? `|#${viewer}` : ''}${generation ? `|g${generation}` : ''}${catalog.unreleased ? '|unreleased' : ''}`;
 }
 
 export function knownCatalogLength(userUUID: string, catalog: CatalogRef, extras: Record<string, string> = {}, tags: string[] = [], keepKey = ''): number | undefined {
@@ -389,7 +500,7 @@ export function knownCatalogLength(userUUID: string, catalog: CatalogRef, extras
 
 // The count a source gave for a whole catalog, held under the catalog's page key, and the catalogs whose first
 // page came without one.
-const sourceCounts = new LRUCache<string, number>({
+const sourceCounts = new LRUCache<string, ListedTotal>({
   max: envInt('JELLYFIN_PAGE_LENGTH_CACHE_MAX', 2000, 1),
   ttl: envInt('JELLYFIN_CATALOG_LENGTH_TTL', 3600, 60) * 1000,
 });
@@ -405,29 +516,47 @@ function noteSourceCount(pageKey: string, page: any[] | null): void {
   countless.delete(pageKey);
 }
 
+// Counts films and shows apart, and after the genre, where other sources may count the whole list.
+const COUNTED_AS_ASKED = /^letterboxd\./;
+
 /**
  * Whether the source's count of a catalog is the length of the list asked for: it is when nothing narrows the
- * list, or only item types do and every type the catalog serves is among them. A box set is not asked of it.
+ * list, or only item types do and every type the catalog serves is among them or is counted apart. A box set is not
+ * asked of it.
  */
 function sourceCountStands(catalog: { id: string; type: string }, extras: Record<string, string>, keepKey: string): boolean {
-  if (extras.genre || extras.search) return false;
+  if (extras.search || (extras.genre && !COUNTED_AS_ASKED.test(catalog.id))) return false;
   if (!keepKey) return true;
   // A key holds the item types first; anything after a separator is another filter.
   if (/[|#]/.test(keepKey)) return false;
   const wanted = wantedTypes(keepKey);
-  if (!wanted) return true;
+  if (!wanted || COUNTED_AS_ASKED.test(catalog.id)) return true;
   // A catalog not held to one type may hold films and shows alike.
   const serves = (!EXTERNAL_CATALOG.test(catalog.id) && CATALOG_SERVES[catalog.type]) || ['Movie', 'Series'];
   return serves.every((type) => type === 'BoxSet' || wanted.has(type));
 }
 
-function listLengthOf(lengthKey: string, pageKey: string, stands: boolean): number | undefined {
-  return catalogLengths.get(lengthKey) ?? (stands ? sourceCounts.get(pageKey) : undefined);
+function listLengthOf(lengthKey: string, pageKey: string, stands: boolean, keepKey: string): number | undefined {
+  const held = catalogLengths.get(lengthKey);
+  if (held !== undefined) return held;
+  const count = stands ? sourceCounts.get(pageKey) : undefined;
+  if (typeof count !== 'object') return count;
+  const wanted = wantedTypes(keepKey);
+  return (!wanted || wanted.has('Movie') ? count.Movie : 0) + (!wanted || wanted.has('Series') ? count.Series : 0);
+}
+
+/** Whether a catalog saved as one type turns out to hold films and shows. Only a source that counts them apart can tell. */
+export async function holdsFilmsAndShows(userUUID: string, catalog: CatalogRef, extras: Record<string, string> = {}, tags: string[] = []): Promise<boolean> {
+  if (!COUNTED_AS_ASKED.test(catalog.id)) return false;
+  const pageKey = lengthKeyFor(userUUID, catalog, extras, tags);
+  if (!sourceCounts.has(pageKey)) noteSourceCount(pageKey, await fetchCatalogPage(userUUID, catalog.type, catalog.id, extras, tags, catalog.unreleased));
+  const count = sourceCounts.get(pageKey);
+  return typeof count === 'object' && count.Movie > 0 && count.Series > 0;
 }
 
 /** How long a list is known to be: measured by a walk to its end, or else counted by its source where that count stands. */
 export function knownListLength(userUUID: string, catalog: CatalogRef, extras: Record<string, string> = {}, tags: string[] = [], keepKey = ''): number | undefined {
-  return listLengthOf(lengthKeyFor(userUUID, catalog, extras, tags, keepKey), lengthKeyFor(userUUID, catalog, extras, tags), sourceCountStands(catalog, extras, keepKey));
+  return listLengthOf(lengthKeyFor(userUUID, catalog, extras, tags, keepKey), lengthKeyFor(userUUID, catalog, extras, tags), sourceCountStands(catalog, extras, keepKey), keepKey);
 }
 
 /**
@@ -439,12 +568,12 @@ export async function learnListLength(userUUID: string, catalog: CatalogRef, ext
   const lengthKey = lengthKeyFor(userUUID, catalog, extras, tags, keepKey);
   const pageKey = lengthKeyFor(userUUID, catalog, extras, tags);
   const stands = sourceCountStands(catalog, extras, keepKey);
-  const held = listLengthOf(lengthKey, pageKey, stands);
+  const held = listLengthOf(lengthKey, pageKey, stands, keepKey);
   if (held !== undefined || !stands || countless.has(pageKey)) return held;
 
   const first = await fetchWindow(userUUID, catalog, 0, 1, extras, undefined, tags)
     .catch((): Window => ({ items: [], hasMore: false, failed: true }));
-  const learned = listLengthOf(lengthKey, pageKey, stands);
+  const learned = listLengthOf(lengthKey, pageKey, stands, keepKey);
   if (learned === undefined && !first.failed) countless.set(pageKey, true);
   return learned;
 }
@@ -540,7 +669,7 @@ export async function fetchWindow(
   let pageLength = pageLengths.get(pageKey);
 
   if (!pageLength && startIndex > 0 && !filtering) {
-    const probe = await fetchCatalogPage(userUUID, catalog.type, catalog.id, extras, tags);
+    const probe = await fetchCatalogPage(userUUID, catalog.type, catalog.id, extras, tags, catalog.unreleased);
     noteSourceCount(pageKey, probe);
     if (probe && advanceOf(probe) > 0) {
       pageLength = pageSizes.get(probe) ?? advanceOf(probe);
@@ -570,6 +699,7 @@ export async function fetchWindow(
   let exhausted = false;
   let failed = false;
   let randomize = false;
+  let partial = false;
 
   // A length counts what a client was shown, which runs behind the catalog's own
   // positions a cursor walks by, so it would end that walk early.
@@ -616,7 +746,7 @@ export async function fetchWindow(
     const fetched = await Promise.all(skips.map((at) => fetchCatalogPage(userUUID, catalog.type, catalog.id, {
       ...extras,
       ...(at > 0 ? { skip: String(at) } : {}),
-    }, tags)));
+    }, tags, catalog.unreleased)));
     pages += skips.length;
 
     for (let i = 0; i < fetched.length; i++) {
@@ -628,6 +758,7 @@ export async function fetchWindow(
       }
       noteSourceCount(pageKey, page);
       if (randomizedPages.has(page)) randomize = true;
+      if (partialPages.has(page)) partial = true;
       if (servedPages.has(page) && !sequential) {
         sequential = true;
         servedCatalogs.set(pageKey, true);
@@ -686,10 +817,10 @@ export async function fetchWindow(
   const exact = filtering || startIndex === 0 || !!cursor;
   const ended = exhausted && !failed;
   const reached = startIndex - offset + collected.length;
-  if (ended && exact) rememberLength('catalog', lengthKey, reached);
+  if (ended && exact && !partial) rememberLength('catalog', lengthKey, reached);
   else if (outgrown()) forgetCatalogLength(lengthKey);
   // A filter known only by its function, or a pick on the viewer's own state, keeps less than the source counted.
-  const listLength = listLengthOf(lengthKey, pageKey, !pick && (!keep || !!keepKey) && sourceCountStands(catalog, extras, keepKey));
+  const listLength = listLengthOf(lengthKey, pageKey, !pick && (!keep || !!keepKey) && sourceCountStands(catalog, extras, keepKey), keepKey);
 
   // Duplicates are dropped above, so trimming by count would cut into the window
   // itself; the offset only ever covers items that came before startIndex.
@@ -1339,7 +1470,8 @@ async function readMeta(
   id: string,
   beforeArt: boolean
 ): Promise<any | null> {
-  const key = `${userUUID}|${stremioType}|${id}${beforeArt ? '|raw' : ''}`;
+  const config = await require('../configApi').loadSharedConfig(userUUID).catch(() => null);
+  const key = `${userUUID}|${config?.configHash ?? ''}|${stremioType}|${id}${beforeArt ? '|raw' : ''}`;
   const held = metaMemo.get(key);
   if (held === NO_META) return null;
   if (held) return held;
@@ -1359,7 +1491,7 @@ async function readMeta(
       const meta = body?.meta ?? null;
       if (meta) {
         metaMemo.set(key, meta);
-        if (stremioType === 'series' && !beforeArt) require('./episodeIndex').rememberSeriesIndex(userUUID, id, meta);
+        if (stremioType === 'series' && !beforeArt) require('./episodeIndex').rememberSeriesIndex(userUUID, config, id, meta);
       } else {
         metaMemo.set(key, NO_META);
       }

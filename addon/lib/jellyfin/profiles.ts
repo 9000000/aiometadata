@@ -3,11 +3,13 @@
 import { createHash } from 'crypto';
 import { allowsUnrated, hasAgeRatingCap, passesAgeRating, resolveInstallFilters } from '../../utils/ageRating';
 import { normaliseJellyfinId } from './idsCodec';
+import { isPicturePath, pictureUploadsEnabled } from './pictures';
 import { isPinHash } from './pins';
 import { ACCOUNT_SERVICES, ACCOUNT_SERVICE_LIST, AccountService, accountOwner, credentialOf, trackerConfig, withAccountOwner } from '../accounts';
 import { liveTvPickOf } from './livetv/pick';
 import { viewingWindowOf, type ViewingWindow } from './viewingHours';
 import { withTagExclusions } from '../../utils/tagExclusions';
+import { EVERYONE } from './userConfiguration';
 
 /** The main user is the configuration itself, under the id it always had. */
 export interface Profile {
@@ -15,7 +17,7 @@ export interface Profile {
   id: string | null;
   name: string;
   userId: string;
-  /** An image address, or null when none is set. */
+  /** An image address or an uploaded picture's path, or null when none is set. */
   avatar: string | null;
   /** Profile tags this user is made of; none means every catalog. */
   tags: string[];
@@ -31,6 +33,8 @@ export interface Profile {
   watchlistServices?: string[];
   /** Overrides the configuration's stream addon for this user. */
   streamUrl?: string;
+  /** Overrides the art Continue Watching and Next Up show for this user. */
+  continueWatchingArt?: string;
   /** Hash of the PIN asked before anyone becomes this user. */
   pin?: string;
   viewingHours?: ViewingWindow[];
@@ -46,7 +50,7 @@ export function defaultUserName(config: any, userUUID: string): string {
 const IMAGE_URL = /^https?:\/\//i;
 
 function avatarOf(value: unknown): string | null {
-  return typeof value === 'string' && IMAGE_URL.test(value.trim()) ? value.trim() : null;
+  return typeof value === 'string' && (IMAGE_URL.test(value.trim()) || (isPicturePath(value) && pictureUploadsEnabled())) ? value.trim() : null;
 }
 
 /** Changes whenever the picture would, so a client drops its cached copy. */
@@ -59,6 +63,9 @@ export function profileUserId(userUUID: string, id: string | null): string {
   if (!id) return serverId;
   return createHash('md5').update(`${serverId}|user|${id}`).digest('hex');
 }
+
+/** The id apps read and save everyone's settings under. */
+export const everyoneUserId = (userUUID: string): string => profileUserId(userUUID, EVERYONE);
 
 /** Only tags the configuration still has; a renamed or deleted one drops out. */
 function knownTags(config: any, wanted: unknown): string[] {
@@ -131,6 +138,7 @@ export function listProfiles(config: any, userUUID: string): Profile[] {
       creditsWatched: user.creditsWatched === true,
       watchlistServices: Array.isArray(user.watchlistServices) ? user.watchlistServices.map(String) : undefined,
       streamUrl: typeof user.streamUrl === 'string' && user.streamUrl.trim() ? user.streamUrl.trim() : undefined,
+      continueWatchingArt: typeof user.continueWatchingArt === 'string' ? user.continueWatchingArt : undefined,
       pin: isPinHash(user.pin) ? user.pin : undefined,
       liveTv: user.liveTv,
     });
@@ -146,10 +154,10 @@ export function profileByName(config: any, userUUID: string, username: unknown):
   return profiles.find((p) => p.id && p.name.toLowerCase() === wanted) ?? profiles[0];
 }
 
-export function profileById(config: any, userUUID: string, id: string | null | undefined): Profile {
+export function profileById(config: any, userUUID: string, id: string | null | undefined): Profile | null {
   const profiles = listProfiles(config, userUUID);
   if (!id) return profiles[0];
-  return profiles.find((p) => p.id === id) ?? profiles[0];
+  return profiles.find((p) => p.id === id) ?? null;
 }
 
 export function profileByUserId(config: any, userUUID: string, userId: unknown): Profile | null {
@@ -185,7 +193,7 @@ function heldWatchlistServices(held: any, watchlistServices: string[]): string[]
 
 /** The same catalogs and cap an install URL naming this user's tags would get. */
 export function scopeConfigToProfile(config: any, userUUID: string, id: string | null): any {
-  const profile = profileById(config, userUUID, id);
+  const profile = profileById(config, userUUID, id) ?? profileById(config, userUUID, null);
   const liveTv = liveTvPickOf(profile.liveTv);
   if (!profile.id && !profile.tags.length && !profile.hiddenTags.length) {
     return liveTv || config?.jellyfinLiveTv ? { ...config, jellyfinLiveTv: liveTv } : config;
@@ -211,6 +219,7 @@ export function scopeConfigToProfile(config: any, userUUID: string, id: string |
           ? { jellyfinWatchlistServices: owns ? heldWatchlistServices(held, profile.watchlistServices) : profile.watchlistServices }
           : owns ? { jellyfinWatchlistServices: undefined } : {}),
         ...(profile.streamUrl ? { jellyfinStreamUrl: profile.streamUrl } : {}),
+        ...(profile.continueWatchingArt ? { jellyfinContinueWatchingArt: profile.continueWatchingArt } : {}),
       }
     : { ...config, jellyfinProfileTags: profile.tags, jellyfinProfileHiddenTags: profile.hiddenTags };
   scoped.jellyfinLiveTv = liveTv;

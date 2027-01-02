@@ -89,7 +89,13 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     keywords: ['users', 'profiles', 'family', 'household', 'viewer', 'add person', 'add user'],
   },
   {
-    id: 'people.pin', section: 'people', anchor: 'main.jellyfin', requires: 'jellyfin',
+    id: 'people.ownPassword', section: 'people', anchor: null, requires: 'jellyfin',
+    label: "A Person's Own Password",
+    description: 'Invite someone to choose a password that opens their profile only.',
+    keywords: ['invite', 'invitation', 'password', 'sign in', 'login', 'share', 'link', 'qr', 'join', 'family'],
+  },
+  {
+    id: 'people.pin', section: 'people', anchor: 'main.sign-in', requires: 'jellyfin',
     label: 'PIN',
     description: 'Asked when someone switches to a person, and on the viewing page.',
     keywords: ['pin', 'lock', 'kids', 'children', 'password', 'protect'],
@@ -105,6 +111,12 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     label: "A Person's Own Stream Addon",
     description: 'An addon one person plays from instead of the one set for everyone.',
     keywords: ['stream', 'addon', 'aiostreams', 'override', 'per person'],
+  },
+  {
+    id: 'people.ownContinueWatchingImage', section: 'people', anchor: null, requires: 'jellyfin',
+    label: "A Person's Own Continue Watching Image",
+    description: 'The art one person sees in Continue Watching and Next Up instead of the one set for everyone.',
+    keywords: ['next up', 'art', 'thumbnail', 'landscape', 'background', 'poster', 'override', 'per person'],
   },
   {
     id: 'people.continueWatching', section: 'people', anchor: 'main.tracking',
@@ -668,6 +680,18 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     keywords: ['jellyfin', 'skip', 'intro', 'credits', 'recap', 'markers', 'aniskip', 'introdb'],
   },
   {
+    id: 'jellyfin.themeSongs', section: 'jellyfin', anchor: 'theme-songs',
+    label: 'Anime Theme Songs',
+    description: "Plays an anime's opening on its page in Jellyfin apps.",
+    keywords: ['jellyfin', 'theme', 'music', 'song', 'opening', 'soundtrack', 'anime', 'animethemes'],
+  },
+  {
+    id: 'jellyfin.themeSongsIndex', section: 'jellyfin', anchor: 'theme-songs-file',
+    label: 'Theme Songs From a Link',
+    description: 'A JSON file of theme songs for shows, from any address.',
+    keywords: ['jellyfin', 'theme', 'music', 'song', 'json', 'raw', 'github', 'index', 'url', 'tv show'],
+  },
+  {
     id: 'jellyfin.resolveOnOpen', section: 'jellyfin', anchor: 'resolve-on-open',
     label: 'Wait for Streams on Open',
     description: "Load a title's versions as soon as it opens.",
@@ -692,10 +716,22 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     keywords: ['jellyfin', 'upcoming', 'missing', 'episodes'],
   },
   {
+    id: 'jellyfin.continueWatchingImage', section: 'jellyfin', anchor: 'continue-watching-image',
+    label: 'Continue Watching Image',
+    description: 'The art shown in Continue Watching and Next Up on Jellyfin apps.',
+    keywords: ['jellyfin', 'next up', 'resume', 'art', 'thumbnail', 'landscape', 'background', 'poster', 'url pattern'],
+  },
+  {
     id: 'jellyfin.upcomingRow', section: 'jellyfin', anchor: 'upcoming-row',
     label: 'Upcoming Row',
     description: 'What the Jellyfin Upcoming row lists.',
     keywords: ['jellyfin', 'next up', 'airing', 'calendar'],
+  },
+  {
+    id: 'jellyfin.popularReleases', section: 'jellyfin', anchor: 'popular-releases',
+    label: 'Popular Releases on the Calendar',
+    description: 'Popular films coming out digitally or in cinemas, on Jellyfin calendars.',
+    keywords: ['jellyfin', 'calendar', 'digital', 'cinema', 'theater', 'movies', 'films', 'upcoming', 'release'],
   },
   {
     id: 'jellyfin.similarTitles', section: 'jellyfin', anchor: 'similar-titles',
@@ -767,7 +803,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     id: 'catalogs.mdblist', section: 'catalogs', anchor: null,
     label: 'MDBList Catalogs',
     description: 'Import your public and private lists from MDBList.com to use as catalogs.',
-    keywords: ['mdblist', 'list', 'catalog'],
+    keywords: ['mdblist', 'list', 'catalog', 'watchlist', 'favorites'],
   },
   {
     id: 'catalogs.simkl', section: 'catalogs', anchor: null,
@@ -792,8 +828,8 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   {
     id: 'catalogs.anilist', section: 'catalogs', anchor: null,
     label: 'AniList Catalogs',
-    description: 'Watchlists, trending anime, and imported user lists from AniList.',
-    keywords: ['anilist', 'anime', 'watchlist', 'trending'],
+    description: 'Watchlists, trending and seasonal anime, and imported user lists from AniList.',
+    keywords: ['anilist', 'anime', 'watchlist', 'trending', 'season', 'upcoming'],
   },
   {
     id: 'catalogs.tmdbDiscover', section: 'catalogs', anchor: null,

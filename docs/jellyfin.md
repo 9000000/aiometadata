@@ -31,6 +31,10 @@ Treat the address like the install URL: anyone holding it and a password can bro
 
 **Client password.** A separate password that only opens this address. Replacing it signs every client out, which is the quickest way to revoke a device you no longer trust.
 
+**A person's own password.** On **People**, **Invite** gives someone a link, or a QR code, to choose a password only they know. It signs in to their profile and no other: their app needs a password again before it switches to anyone else, and it opens neither the configuration nor the viewing page. The page then shows the server address and their user name, and takes the code of a TV's Quick Connect. They can bookmark it and add devices later without you. A link works once and closes after three days. A new invite replaces a forgotten password, and **Remove access** signs them out everywhere while their history stays.
+
+**A PIN in any app.** An app that never asks for a PIN takes it in its password box, after the password and a slash: `password/PIN`. Someone signing in with their own password does not need it.
+
 **Quick Connect.** The client shows a code, you enter it in the Jellyfin tab, and the client is signed in without any password, as the person picked above the code. The code is approved as soon as its sixth digit is typed or pasted. Codes expire after ten minutes. Clients that lack Quick Connect use the client password.
 
 A sign-in lasts until the client goes thirty days without using it (`JELLYFIN_TOKEN_TTL`, seconds); every use starts the thirty days again. Sign-ins are kept in the database, so a restart or an update never signs a client out.
@@ -46,7 +50,7 @@ The server shows a list of users on the sign-in screen, the way a household's Je
 - **Accounts.** A user who is someone else can connect their own Simkl, MDBList, PublicMetaDB, AniList and MyAnimeList. Once any is connected, everything they play, mark, drop or heart goes to those accounts alone, their shelves read from them, and your trackers are neither read nor written for them. Each account has its own **Watch tracking** switch and **Movies** and **Series** filters; **It counts as watched** in **Watch Tracking** applies to everyone. Simkl can be connected with a PIN typed on the user's own phone. **You, on fewer catalogs** can't be picked while accounts are connected.
 - **Continue Watching from**, **Watchlist** and **Skip intro and credits**, explained in the sections below. Each card carries its own copies, so a user who is you can still read a different watchlist shelf or a different skip source.
 - **Jellyfin.** The **Jellyfin** part of the card holds the user's PIN, a stream addon and skip source of their own, and when a title counts as watched for them. The stream addon and skip source in step 3 of the **Jellyfin** tab are everyone's, yours included, until a card sets its own.
-- **Picture.** Click the avatar to set an image URL.
+- **Picture.** Click the avatar to set an image URL, or to upload a picture where the server allows it (`JELLYFIN_PICTURE_UPLOADS_ENABLED`). An uploaded picture is cropped to a square and kept on this server, so an exported configuration does not carry it to another one.
 
 A user is stored in the configuration and reaches the client once the configuration is saved.
 
@@ -93,6 +97,10 @@ Each version carries what can be read from the stream: resolution and dynamic ra
 
 The stream addon adds parsed data only for a user agent it recognises. `JELLYFIN_STREAM_USER_AGENT` sets what the server sends; for AIOStreams a value starting with `AIOStreams/` is what unlocks it.
 
+### Players that drop the sign-in
+
+Some clients hand the video to a player that leaves out the sign-in token when it fetches the stream, the download or a subtitle. Such a request plays when it carries the `PlaySessionId` a signed-in client was given for that title. It opens that one title, as the user it was given to, so their rating limit, viewing hours and download setting still apply. It stops working when that client signs out, when the user is removed, or after twelve hours (`JELLYFIN_ISSUED_SOURCE_TTL`, seconds). A subtitle address with neither token nor `PlaySessionId` is answered only for a subtitle list a signed-in client was sent within the last hour (`JELLYFIN_SUBTITLE_TTL`). Everything else still needs the token.
+
 ### Subtitles
 
 External subtitles come from two places, both offered as subtitle streams on each version:
@@ -101,6 +109,22 @@ External subtitles come from two places, both offered as subtitle streams on eac
 - every addon in the configuration that declares a subtitle resource, asked with the file's hash, size and name so it can match the release.
 
 Anime titles known under a Kitsu or MyAnimeList id are also asked under their IMDb id, since most subtitle addons only know that one. The subtitle languages a profile chose in its client (its ordered `SubtitleLanguages` list, else `SubtitleLanguagePreference`) come first, up to `JELLYFIN_SUBTITLES_PER_PREFERRED_LANGUAGE` files each. The other languages are spread round-robin so one language with dozens of files does not crowd out the rest: `JELLYFIN_SUBTITLES_PER_LANGUAGE` per language, `JELLYFIN_SUBTITLES_MAX` in total. A stream's own subtitles stay ahead of the addons', picked as they would be without them. A `PlaybackInfo` body with `SkipSubtitles: true` is answered without asking the subtitle addons; asking again for the same version without it adds theirs after the tracks already sent, at the same indexes. SRT, WebVTT, ASS and JSON are converted to whatever the client asks for. Converted text is kept in memory (`JELLYFIN_SUBTITLE_BODY_CACHE_MB`) so a seek or a second device does not fetch the file again.
+
+### Which audio and subtitle a title starts on
+
+Each version names the audio and subtitle track to start on, picked from the settings the user saved in their client:
+
+- **Audio.** With "play default audio track" on, the track the file marks as default. With it off, the first of the user's audio languages the file has, else the file's default. `OriginalLanguage` in that list stands for the language the title was made in, and is followed even with the setting on. A commentary or audio description track is picked only when the file has no other track in that language, or when `AudioTypes` (`main`, `description`, `commentary`) ranks it higher.
+- **Subtitles.** By subtitle mode:
+  - `None`: no subtitle.
+  - `Default`: the file's own default or forced track, in one of the user's subtitle languages when any are set.
+  - `OnlyForced`: a forced track in one of the user's languages, or one with no language tag.
+  - `Always`: a full track in the first of the user's languages that has one, else a forced one.
+  - `Smart`: the same as `Always` when the audio is not in one of the user's subtitle languages, otherwise only a forced track.
+
+Within a language the file's own subtitles come before external ones, then `SubtitleTypes` (`normal`, `sdh`, `forced`, `signs`) decides. An external subtitle is only picked in a language the user set, and never in `Default` mode. With no language set, a forced track the file does not mark as default is only picked in the language of the audio, or with no language tag.
+
+The file's own tracks can only be picked when the stream addon sends the file's real track list. When the languages come from the release name, playback starts on the first audio track and only an external subtitle can be picked.
 
 ### Trailers
 
@@ -119,6 +143,18 @@ Intro, recap and outro markers are served as media segments, so a client with a 
 | Off | no markers, no button |
 
 Each lookup sends the title, season and episode to the service asked. AniSkip is asked under the episode's MyAnimeList entry and number, so an anime browsed by TVDB seasons is translated first; its openings and endings become the intro and outro markers, and its recaps the recap marker. Its submissions are made against one release each, so the file's own length is sent when the stream addon reported it (the metadata's otherwise) and the release nearest to it answers; a length more than a tenth off every known release is a different cut and gets no markers from it. Other users inherit your choice unless their card says otherwise.
+
+### Theme songs
+
+With **Anime theme songs** on, an app that asks for a title's theme music gets the anime's first opening, or its first ending when it has no opening. A season gets its own, and a show gets its first season's. Songs come from [AnimeThemes](https://animethemes.moe), found by the MyAnimeList or AniList entry the title's first episode maps to, and the app is sent to the file there. AnimeThemes does not answer every app; with `JELLYFIN_THEME_SONGS_THROUGH_SERVER` on, this server passes the file on instead, keeping no copy, at up to 4 MB in and out for each play. Titles that are not anime get none, as does an anime AnimeThemes does not have. The files are Opus audio in an Ogg container, so an app has to be able to play those.
+
+**Theme songs from a link** takes the address of a JSON file of theme songs, for shows and for anime without a song on AnimeThemes. A raw GitHub link works, as does the link of the file's page there. The file is a list, or an object with the list under `entries`:
+
+```json
+{ "slug": "Example", "title": "Example - Main Theme", "year": 2008, "ids": { "tvdb": 81189, "imdb": "tt0903747" }, "sources": [{ "format": "mp3", "url": "https://example.com/theme.mp3" }] }
+```
+
+`title` and one `url` are needed. A show is found by its TVDB or IMDb id first. An entry without ids is matched by name, using the year or country in the entry when there is one, and only when no other show of that name could be meant. An entry whose `slug` names another show than its `title` is left out of that. Films are found by IMDb id alone. Files are mp3, ogg, m4a, aac, flac or wav. The server reads the file once for everyone and checks it for changes every day.
 
 ## Watch history
 
@@ -183,6 +219,8 @@ Not every tracker holds every kind of state:
 
 **Upcoming** lists episodes airing within `JELLYFIN_UPCOMING_DAYS` days for every show MDBList lists as followed, plus the shows on the watchlist, plus up to `JELLYFIN_UPCOMING_LOCAL_SHOWS` shows known only from plays here, plus watchlist films not yet released, plus, on Simkl, the next season of an anime the user finished, dated from Simkl's calendar. A next season already on any of the user's Simkl lists is left to that list. The watchlist is read `JELLYFIN_UPCOMING_WATCHLIST_LIMIT` titles deep for shows and for films alike, so a watchlisted show is followed whichever tracker the profile reads. The followed list is kept `JELLYFIN_UPCOMING_TTL` seconds.
 
+**A client's calendar** lists the episodes of the same shows, and the watchlist's films, between the dates it asks for. **Popular releases on the calendar** adds popular films nobody listed: those opening in cinemas in the user's country, those first out digitally, on disc or on TV in any country, or both. The lists come from TMDB by month, along with the release dates of each film in the digital one, and are shared by everyone they read the same for. Only a client that asks its calendar for films shows them.
+
 **Watched ticks** on a film or episode mean the tracker's history, or the playstate table, lists it. A series shows its progress as watched out of aired, counting only regular episodes that have already aired, so a show with specials or a season still airing can reach a full tick. Ticks are applied on library pages, Latest rows and search results alike.
 
 ### How tracker state is read
@@ -213,7 +251,7 @@ The watchlist is the client's favourites. Marking a title favourite adds it to t
 
 **Each shelf is read through its watchlist catalog**, the same one the addon serves: `mdblist.watchlist` (or `mdblist.watchlist.movies` and `mdblist.watchlist.series`), Simkl's Plan to Watch catalogs, AniList's Planning and MyAnimeList's Plan to Watch, and the PublicMetaDB watchlist list. The favourites are therefore as fresh as that catalog's cache: a title added or removed in the tracker's own app shows up once the catalog's cache TTL has run out, then `JELLYFIN_WATCHLIST_MEMO_TTL`. A watchlist catalog in your catalogs uses its own **Cache TTL**; one you never added uses the instance **Catalog Cache TTL**, a day by default. To see tracker-side changes sooner, add the watchlist catalog from the tracker's integration (use **Remove from Home** on it if you don't want the row) and give it a short cache TTL. With both MDBList shelves picked, the unified `mdblist.watchlist` is read in one request, unless your catalogs hold only the separate movies and series catalogs, in which case those are read so their cache is shared. **Jellyfin Playstate Sync Interval** has no effect here; it covers watched state.
 
-**Watchlist catalogs follow the user.** A catalog that means "this account's own list" (MDBList's watchlist, up next and recommendations; Simkl's watchlists and up next; MyAnimeList's lists and suggestions; AniList's own status lists, such as Planning; PublicMetaDB's up next and watchlist) is read from the signed-in user's account when they have one, so one **Watchlist** library shows each user their own list. A user with accounts of their own does not see such catalogs for services they have not connected. Lists picked by id, your AniList custom lists, trending and discover catalogs are the same for everyone, and so are catalogs of accounts a user cannot connect, such as Trakt or TMDB, which show your lists to whoever's tags include them. When a user connects a service whose watchlist is not among the catalogs, their card offers to add it; a catalog added that way is shown only to users holding that service's account, and, while you hold it yourself, to you and to users without accounts, who read yours. A user's PublicMetaDB watchlist is read through your PublicMetaDB watchlist catalog, so they have that shelf only while it is among your catalogs.
+**Watchlist catalogs follow the user.** A catalog that means "this account's own list" (MDBList's watchlist, favorites, up next and recommendations; Simkl's watchlists and up next; MyAnimeList's lists and suggestions; AniList's own status lists, such as Planning; PublicMetaDB's up next and watchlist) is read from the signed-in user's account when they have one, so one **Watchlist** library shows each user their own list. A user with accounts of their own does not see such catalogs for services they have not connected. Lists picked by id, your AniList custom lists, trending and discover catalogs are the same for everyone, and so are catalogs of accounts a user cannot connect, such as Trakt or TMDB, which show your lists to whoever's tags include them. When a user connects a service whose watchlist is not among the catalogs, their card offers to add it; a catalog added that way is shown only to users holding that service's account, and, while you hold it yourself, to you and to users without accounts, who read yours. A user's PublicMetaDB watchlist is read through your PublicMetaDB watchlist catalog, so they have that shelf only while it is among your catalogs.
 
 ## Playlists
 
@@ -288,7 +326,9 @@ Stremio sends add-ons the plays, pauses and stops of its player, and the watched
 
 Posters, backdrops and logos are the ones the configuration already serves. With the [image cache](image-cache.md) on, **Bring Posters to 2:3** (`POSTER_CACHE_SHAPE_POSTERS`, on by default) brings a poster that is not roughly 2:3 to shape before it is stored: a slightly off one is cropped, a landscape one is placed over a blurred fill. This matters in clients that lay posters on a fixed grid, where one wide image otherwise overlaps its neighbours. Without the cache the same shaping is done as the poster is served.
 
-`JELLYFIN_CUSTOM_CSS` is handed to web clients as the server's custom CSS. A theme is one line, an `@import` of its stylesheet.
+`JELLYFIN_CUSTOM_CSS` is the server's custom CSS, applied by Jellyfin web clients and by the AIOStreams apps. A theme is one line, an `@import` of its stylesheet.
+
+The two are built differently, so a theme made for one can look wrong in the other. To style both, put the rules for each in this one setting; the [AIOStreams CSS reference](https://aiostreams.org/reference/web-app-css/) lists what its apps can style. In those apps each person's own CSS applies on top, and anyone can turn the server's off under **Settings → Theme**.
 
 ## Settings
 
@@ -299,9 +339,13 @@ All of these are in the dashboard under **Server**, or as environment variables,
 | Setting | Default | What it does |
 |---|---|---|
 | `JELLYFIN_API_ENABLED` | `false` | Serve the Jellyfin API at `/jellyfin/<configuration>`. |
-| `JELLYFIN_CUSTOM_CSS` | | CSS served to web clients. |
+| `JELLYFIN_PICTURE_UPLOADS_ENABLED` | `false` | Let people upload profile pictures, kept in this server's database. Leave it off on a public server. Switching it off hides pictures already uploaded without deleting them. |
+| `JELLYFIN_CUSTOM_CSS` | | CSS for Jellyfin web clients and the AIOStreams apps. |
 | `JELLYFIN_TOKEN_TTL` (env) | `2592000` | How long a sign-in lasts unused, in seconds. |
+| `JELLYFIN_INVITE_DAYS` | `3` | How many days an unused invite link stays open. |
 | `JELLYFIN_QUICK_CONNECT_TTL` (env) | `600` | How long a Quick Connect code is valid. |
+| `JELLYFIN_LIBRARY_DESCENDANTS_ENABLED` | `false` | List every aired season and episode of a series library when an app asks for them across the whole library, as Infuse's Library Mode does. The first such request reads the details of every show in the library, so leave it off on a public instance. |
+| `JELLYFIN_LIBRARY_DESCENDANTS_MAX_SHOWS` | `500` | Shows per library, from its start, whose seasons and episodes are listed that way. Infuse leaves out the shows past it. |
 | `JELLYFIN_CATALOG_MIN_PAGE` | `10` | A catalog page shorter than this is the last one, so short lists are not asked for pages they do not have. |
 | `JELLYFIN_SHELF_META_CONCURRENCY` | `4` | Titles the Continue Watching and Next Up shelves fetch metadata for at once. A cold anime title costs several requests, and MyAnimeList blocks a burst. |
 | `JELLYFIN_LIVETV_ENABLED` | `false` | Show each playback addon's live channels as Live TV. Off hides Live TV everywhere. |
@@ -331,6 +375,12 @@ All of these are in the dashboard under **Server**, or as environment variables,
 | `JELLYFIN_MAX_TRAILERS` (env) | `8` | The most trailers offered for a title. |
 | `TRAILER_ADDON_TIMEOUT_MS`, `TRAILER_ADDON_TTL`, `TRAILER_ADDON_EMPTY_TTL` | | How long a trailer addon may take, how long its answer is kept, how long a miss is left alone. |
 | `JELLYFIN_SEGMENTS_TTL` | `604800` | How long an episode's skip markers are kept, found or not. |
+| `JELLYFIN_THEME_SONGS_TTL` | `604800` | How long an anime's theme song is kept, found or not. |
+| `JELLYFIN_THEME_INDEX_TTL` | `86400` | How long a linked theme song file is used before it is checked for changes. |
+| `JELLYFIN_THEME_INDEX_MAX_MB` | `40` | The largest theme song file the server reads. |
+| `JELLYFIN_THEME_SONGS_THROUGH_SERVER` | `false` | Whether theme songs are passed on through this server instead of apps loading them from AnimeThemes. |
+| `ANIMETHEMES_TIMEOUT_MS` | `5000` | How long a theme song lookup may take. |
+| `ANIMETHEMES_BASE_URL` | | The full GraphQL address of a mirror or self-hosted instance in place of the public API. |
 | `INTRODB_TIMEOUT_MS`, `ANISKIP_TIMEOUT_MS` | `5000` | How long a skip marker lookup on IntroDB or AniSkip may take. |
 | `INTRODB_BASE_URL`, `ANISKIP_BASE_URL` | | A mirror or self-hosted instance in place of the public API. |
 
@@ -369,6 +419,8 @@ All of these are in the dashboard under **Server**, or as environment variables,
 | `JELLYFIN_UPCOMING_TTL` | `21600` | How long the list of followed shows is kept. |
 | `JELLYFIN_UPCOMING_LOCAL_SHOWS` | `60` | Shows known only from local plays checked for an upcoming episode. |
 | `JELLYFIN_UPCOMING_WATCHLIST_LIMIT` (env) | `100` | Watchlist shows checked for an upcoming episode, and watchlist films for a release date. |
+| `JELLYFIN_POPULAR_RELEASES_TTL` | `86400` | How long a month of popular film releases is kept. |
+| `JELLYFIN_POPULAR_RELEASES_MIN_POPULARITY` | `20` | The lowest TMDB popularity a film needs to be added to a calendar as a popular release. |
 | `JELLYFIN_WATCHLIST_MEMO_TTL` | `60` | How long the merged watchlist counts as fresh after a read, on top of the watchlist catalogs' cache. |
 | `JELLYFIN_WATCHLIST_HELD_TTL` | `21600` | How long a watchlist past its memo still answers item favourite flags while it is read again. |
 | `JELLYFIN_WATCHLIST_MEMORY_MB` | `32` | Memory held for tracker watchlists across all configurations. |
@@ -389,8 +441,10 @@ Clients differ in what they ask for, and a few things are worth knowing when a r
 - **Upcoming** has no window parameter in the Jellyfin API; `JELLYFIN_UPCOMING_DAYS` sets it server-side.
 - **Favourites** is the watchlist. Not every client offers a remove-from-favourites action on every screen; the title page's heart is the reliable place.
 - **Playlists** are not served. A client that offers to play a favourite rather than open it is treating the row as a playlist; use the Favourites view.
+- **Infuse** in Library Mode asks a whole library for its episodes and hides every show that has none, so its TV libraries stay empty until `JELLYFIN_LIBRARY_DESCENDANTS_ENABLED` is on. The first sync of a large library can then take minutes while its shows are read, and an app that gives up finds the read further along when it syncs again. Browsing through Files works either way.
 - **Web clients** cache the server's views; a library that was just tagged away or added appears after a reload.
-- **AIOStreams' web app** finds more to offer on this server than on plain Jellyfin: the server logo and a link to your configuration, switching between users, marking a show watched up to an episode in one step, dropping a show, the stream addon's own name and description for each version, and looking the versions up again. Switching from any user but the first asks for the configuration password, since another user may be kept to some catalogs or a rating.
+- **AIOStreams' web app** finds more to offer on this server than on plain Jellyfin: the server logo and a link to your configuration, switching between users, marking a show watched up to an episode in one step, dropping a show, the stream addon's own name and description for each version, and looking the versions up again. Its version search, quick filters and badges can also read a version's file name, and with AIOStreams as the stream addon its resolution, quality, tags, languages, release group, indexer, service, SeaDex mark and matched expressions. Switching to a user with a PIN asks for it.
+- **Settings for everyone.** In AIOStreams' app the main user gets **Settings for** at the top of **Settings**, once there is another user. **Everyone** holds defaults for the app's settings and for the audio and subtitle settings, and picking a user changes theirs. A user's own choice wins over everyone's. Other Jellyfin clients start on everyone's audio and subtitle settings too. Audio and subtitle settings saved before this existed count as the user's own only where they differ from Jellyfin's defaults. Users who share the main user's history follow everyone's settings but are not listed. Anyone signed in can switch to a main user without a PIN, so set one to keep these settings to yourself. Someone signed in with their own password is asked for a password instead.
 
 ## Troubleshooting
 

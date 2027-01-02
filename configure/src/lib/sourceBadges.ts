@@ -19,6 +19,7 @@ export const sourceBadgeStyles: Record<string, string> = {
   publicmetadb: "bg-fuchsia-800/80 text-fuchsia-200 border-fuchsia-600/50 hover:bg-fuchsia-800",
   rottentomatoes: "bg-red-700/80 text-red-200 border-red-500/50 hover:bg-red-700",
   lumiere: "bg-rose-800/80 text-rose-200 border-rose-600/50 hover:bg-rose-800",
+  handpicked: "bg-purple-900/80 text-purple-200 border-purple-500/50 hover:bg-purple-900",
 };
 
 export const sourceDotStyles: Record<string, string> = {
@@ -39,6 +40,7 @@ export const sourceDotStyles: Record<string, string> = {
   movielens: 'bg-amber-400',
   publicmetadb: 'bg-fuchsia-400',
   lumiere: 'bg-rose-400',
+  handpicked: 'bg-purple-300',
 };
 
 export function getSourceDotStyle(source?: string): string {
@@ -50,6 +52,7 @@ export const sourceBadgeLabels: Record<string, string> = {
   publicmetadb: 'PMDB',
   movielens: 'MLENS',
   rottentomatoes: 'RT',
+  handpicked: 'AI PICKS',
 };
 
 export function getSourceBadgeStyle(source?: string): string {

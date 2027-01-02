@@ -331,10 +331,10 @@ async function startServer(): Promise<void> {
   // the boot line because these are the server's own settings, not ours, and
   // changing them quietly is not something an operator should have to discover.
   const tuning = await require('./lib/redisAutotune').applyRedisTuning();
+  // Before requests are let in, so a sign-in still in Redis is found by its first request.
+  await require('./lib/signIns').moveRedisSignIns();
   readiness.markReady('redis');
   ok('redis', describeTuning(tuning));
-
-  require('./lib/authSession').backfillSessionIndex().catch(() => undefined);
 
   // Cache path migration
   await runCachePathMigration();
@@ -392,15 +392,7 @@ async function startServer(): Promise<void> {
     startRecommendationRefresh();
   }
 
-  // Cache cleanup scheduler SCANs the entire Redis DB + checks TTL per key.
-  // In LITE_MODE this would generate thousands of requests, so skip it.
   const indexModule = require('./index.js');
-  if (!isLiteMode()) {
-    const { startCacheCleanupScheduler } = require('./lib/cacheCleanupScheduler.js');
-    startCacheCleanupScheduler(indexModule.getDashboardAPI());
-  } else {
-    consola.info('[Cache-Cleanup-Scheduler] Skipped in LITE_MODE');
-  }
 
   if (!isLiteMode()) {
     indexModule.startEssentialWarmingSchedules();

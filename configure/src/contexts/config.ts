@@ -44,6 +44,9 @@ export type SkipProvider = 'publicmetadb' | 'aniskip' | 'introdb';
 /** Providers in the order they are asked; a list leaves out the ones switched off. */
 export type SkipSource = 'auto' | 'off' | SkipProvider | SkipProvider[];
 
+/** `app` leaves the picture to each app. */
+export type ContinueWatchingArt = 'app' | 'thumbnail' | 'landscape' | 'background' | 'poster';
+
 /** The Live TV groups picked for a user, from one playback addon. */
 export interface LiveTvPick {
   addon: string;
@@ -72,6 +75,8 @@ export interface JellyfinUser {
   watchlistServices?: string[];
   /** Overrides the configuration's stream addon for this user. */
   streamUrl?: string;
+  /** Art this user's Continue Watching and Next Up show. Absent follows the one set for everyone. */
+  continueWatchingArt?: ContinueWatchingArt;
   liveTv?: LiveTvPick;
   /** Accounts this card holds for itself, when it isn't `trackers`. */
   accounts?: JellyfinUserAccounts;
@@ -87,7 +92,7 @@ export interface CatalogConfig {
   type: 'movie' | 'series' | 'anime' | 'all';
   enabled: boolean;
   tags?: string[];
-  source: 'tmdb' | 'tvdb' | 'mal' | 'tvmaze' | 'mdblist' | 'trakt' | 'streaming' | 'stremthru' | 'custom' | 'anilist' | 'letterboxd' | 'simkl' | 'movielens' | 'flixpatrol' | 'publicmetadb' | 'recommendations' | 'merged' | 'lumiere' | 'aiom'; // Keep source as the display label
+  source: 'tmdb' | 'tvdb' | 'mal' | 'tvmaze' | 'mdblist' | 'trakt' | 'streaming' | 'stremthru' | 'custom' | 'anilist' | 'letterboxd' | 'simkl' | 'movielens' | 'flixpatrol' | 'publicmetadb' | 'recommendations' | 'merged' | 'lumiere' | 'aiom' | 'handpicked'; // Keep source as the display label
   sourceUrl?: string; // Store the actual URL for StremThru and custom catalogs
   showInHome: boolean;
   genres?: string[]; // Optional genres array for catalogs that support genre filtering
@@ -119,6 +124,8 @@ export interface CatalogConfig {
   row?: CatalogRowOptions;
   // List metadata (item count, privacy, author, description, AniList-specific fields, Trakt Up Next settings, Letterboxd-specific fields, TMDB-specific fields)
   metadata?: {
+    /** What a handpicked list was asked for, so it can be made again where the list itself is not held. */
+    handpicked?: { request: string; kinds: Array<'movie' | 'series' | 'anime'> };
     itemCount?: number;
     privacy?: string;
     author?: string;
@@ -141,6 +148,7 @@ export interface CatalogConfig {
     isPublic?: boolean;
     listType?: string;
     hideUnreleased?: boolean;
+    excludeAnime?: boolean;
     hideWatchedTrakt?: boolean;
     hideWatchedAnilist?: boolean;
     hideWatchedMdblist?: boolean;
@@ -436,6 +444,8 @@ export interface AppConfig {
     order?: 'suggested' | 'popular' | 'acclaimed' | 'balanced';
     /** Titles with fewer votes than this are dropped, whatever the ordering. */
     min_votes?: number;
+    /** Opens each title's description with the model's reason for it. On unless set to false. */
+    show_reasons?: boolean;
   };
   searchEnabled: boolean;
   sessionId: string;
@@ -511,6 +521,16 @@ export interface AppConfig {
   jellyfinUpcomingMode?: 'airing';
   /** Films in Upcoming and the calendar are dated by their first home release. Release date when unset. */
   jellyfinFilmDates?: 'home';
+  /** Popular films coming out that calendars list, watchlisted or not. None when unset. */
+  jellyfinPopularReleases?: 'digital' | 'cinema' | 'both';
+  /** Art Continue Watching and Next Up show for every item. Each app's own choice when unset. */
+  jellyfinContinueWatchingArt?: ContinueWatchingArt;
+  /** Where theme songs apps play on a title's page come from. None when unset. */
+  jellyfinThemeSongs?: 'animethemes';
+  /** Address of a JSON file of theme songs, for what the source above has none for. */
+  jellyfinThemeSongsIndex?: string;
+  /** Clips apps play before a film, picked for the version about to play. */
+  jellyfinIntros?: import('@shared/introFormats').IntroClip[];
   /** Where a title's similar titles come from. TMDB when unset. */
   jellyfinSimilarSource?: 'simkl';
   jellyfinLatestRows?: boolean;

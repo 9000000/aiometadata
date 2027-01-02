@@ -57,6 +57,8 @@ interface GenerateContentOptions {
   systemPrompt?: string;
   useGrounding?: boolean;
   timeout?: number;
+  /** none, minimal, low, medium or high. Left out, the model thinks at its own default. */
+  reasoningEffort?: string;
 }
 
 interface GenerateContentResult {
@@ -66,6 +68,7 @@ interface GenerateContentResult {
   promptFeedback: any | null;
   finishReason: string | null;
   safetyRatings: any | null;
+  usage: { promptTokens?: number; completionTokens?: number; thinkingTokens?: number } | null;
 }
 
 const getGeminiProxyUrl = (): string | null => {
@@ -104,14 +107,42 @@ const createGeminiDispatcher = (): any => {
 
 const geminiDispatcher: any = createGeminiDispatcher();
 
-async function generateContent({ apiKey, model, prompt, systemPrompt, useGrounding = false, timeout = 30000 }: GenerateContentOptions): Promise<GenerateContentResult> {
+const THINKING_LEVELS = ['MINIMAL', 'LOW', 'MEDIUM', 'HIGH'] as const;
+
+/** No Gemini model turns thinking fully off, so none asks for the lowest level. */
+const FIRST_LEVEL: Record<string, number> = { none: 0, minimal: 0, low: 1, medium: 2, high: 3 };
+
+/** Levels each model has refused, so a refusal costs one request per process. */
+const refusedLevels = new Map<string, Set<string>>();
+const REFUSALS_KEPT = 200;
+
+function noteRefusal(model: string, level: string): void {
+  if (!refusedLevels.has(model) && refusedLevels.size >= REFUSALS_KEPT) {
+    refusedLevels.delete(refusedLevels.keys().next().value as string);
+  }
+  const refused = refusedLevels.get(model) ?? new Set<string>();
+  refused.add(level);
+  refusedLevels.set(model, refused);
+}
+
+/** The levels to try in order: the chosen one, then each above it, then none sent. */
+function levelsToTry(model: string, effort: string | undefined): Array<string | null> {
+  const first = effort ? FIRST_LEVEL[effort] : undefined;
+  if (first === undefined) return [null];
+  const refused = refusedLevels.get(model);
+  return [...THINKING_LEVELS.slice(first).filter(level => !refused?.has(level)), null];
+}
+
+const refusedThinking = (statusCode: number, data: any): boolean =>
+  statusCode === 400 && /thinking/i.test(String(data?.error?.message ?? ''));
+
+async function generateContent({ apiKey, model, prompt, systemPrompt, useGrounding = false, timeout = 30000, reasoningEffort }: GenerateContentOptions): Promise<GenerateContentResult> {
   const breakerState = modelCircuitBreaker.get(model);
   if (breakerState && Date.now() < breakerState.openUntil) {
     const breakerError: any = new Error(`Gemini circuit breaker open for ${model}`);
     breakerError.code = 'CIRCUIT_BREAKER_OPEN';
     throw breakerError;
   }
-
   const url = `${GEMINI_BASE_URL}/models/${model}:generateContent`;
   const startTime = Date.now();
 
@@ -134,27 +165,38 @@ async function generateContent({ apiKey, model, prompt, systemPrompt, useGroundi
   const headersTimeout = timeout;
   const bodyTimeout = Math.min(timeout, 30000);
 
-  try {
+  const send = async (payload: any): Promise<{ statusCode: number; data: any }> => {
     const { statusCode, body: responseBody } = await request(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'x-goog-api-key': apiKey,
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify(payload),
       dispatcher: geminiDispatcher,
       headersTimeout,
       bodyTimeout,
     });
-
     const rawText = await responseBody.text();
-    let data: any = null;
+    let parsed: any = null;
     if (rawText) {
       try {
-        data = JSON.parse(rawText);
+        parsed = JSON.parse(rawText);
       } catch {
-        data = null;
+        parsed = null;
       }
+    }
+    return { statusCode, data: parsed };
+  };
+
+  try {
+    let statusCode = 0;
+    let data: any = null;
+    for (const level of levelsToTry(model, reasoningEffort)) {
+      const payload = level ? { ...body, generationConfig: { thinkingConfig: { thinkingLevel: level } } } : body;
+      ({ statusCode, data } = await send(payload));
+      if (!level || !refusedThinking(statusCode, data)) break;
+      noteRefusal(model, level);
     }
     const responseTime = Date.now() - startTime;
 
@@ -177,7 +219,8 @@ async function generateContent({ apiKey, model, prompt, systemPrompt, useGroundi
     requestTracker.trackProviderCall('gemini', responseTime, true);
 
     const candidate = data?.candidates?.[0];
-    const text = candidate?.content?.parts?.[0]?.text || null;
+    // An answer can come in several parts, and thoughts are not part of it.
+    const text = (candidate?.content?.parts ?? []).filter((part: any) => !part?.thought).map((part: any) => part?.text ?? '').join('') || null;
     const groundingMetadata = candidate?.groundingMetadata || null;
 
     return {
@@ -187,6 +230,13 @@ async function generateContent({ apiKey, model, prompt, systemPrompt, useGroundi
       promptFeedback: data?.promptFeedback || null,
       finishReason: candidate?.finishReason || null,
       safetyRatings: candidate?.safetyRatings || null,
+      usage: data?.usageMetadata
+        ? {
+          promptTokens: data.usageMetadata.promptTokenCount,
+          completionTokens: data.usageMetadata.candidatesTokenCount,
+          thinkingTokens: data.usageMetadata.thoughtsTokenCount,
+        }
+        : null,
     };
   } catch (error: any) {
     if (error?.code === 'CIRCUIT_BREAKER_OPEN') {

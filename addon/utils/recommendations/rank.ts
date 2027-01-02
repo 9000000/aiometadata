@@ -5,6 +5,7 @@ import type { TasteProfile } from './profile';
 import { collectWatchedRows, rowKind, titleKeys, watchedIndex, type WatchedRow } from './history';
 import { envInt } from '../envNumber';
 import { matchTitle } from '../titleMatch';
+import { salvageEntries } from '../salvageEntries';
 
 const logger = consola.withTag('Recommendations');
 
@@ -44,7 +45,7 @@ async function fetchRecent(profile: TasteProfile, kind: RecommendKind, chosen: a
   return cacheWrapGlobal(key, async () => {
     const { generateContent } = require(chosen.clientPath);
     try {
-      const { reasoningEffort, budgetFor }: any = require('./provider');
+      const { reasoningEffort, budgetFor, stepTimeoutMs }: any = require('./provider');
       // Through an engine here the results are searched here and handed to the model, which then only reads. Short
       // searches find release lists where a sentence finds news pages, and being the same for everyone they are
       // shared through the search cache; films and shows are asked apart, since one search for both finds neither.
@@ -67,7 +68,7 @@ async function fetchRecent(profile: TasteProfile, kind: RecommendKind, chosen: a
         reasoningEffort: reasoningEffort(config),
         // Floored at the client's own default, which this call used to get.
         maxTokens: budgetFor(2048, reasoningEffort(config), 8192),
-        timeout: envInt('RECOMMENDATION_RECENT_TIMEOUT', 60, 5) * 1000,
+        timeout: stepTimeoutMs('RECOMMENDATION_RECENT_TIMEOUT', 60),
       });
       const queries = result?.groundingMetadata?.webSearchQueries;
       const usage = result?.usage;
@@ -75,6 +76,7 @@ async function fetchRecent(profile: TasteProfile, kind: RecommendKind, chosen: a
         `Recent ${kind} search via ${chosen.model}: `
         + (queries?.length ? `${queries.length} queries, ` : '')
         + (usage?.promptTokens ? `${usage.promptTokens} prompt tokens, ` : '')
+        + (usage?.thinkingTokens ? `${usage.thinkingTokens} thinking tokens, ` : '')
         + (usage?.cost ? `$${Number(usage.cost).toFixed(4)}, ` : '')
         + `${(result?.text || '').length} chars back`
         + (!result?.text && result?.finishReason ? `, finish_reason=${result.finishReason}` : '')
@@ -184,7 +186,7 @@ export function eraBrief(rows: WatchedRow[], kind: RecommendKind, want: number, 
 
 /** A model follows "French (France)" more reliably than "fr-FR", so the tag is
  *  spelled out in English. A tag that cannot be named is passed on as it is. */
-function languageName(tag: string): string {
+export function languageName(tag: string): string {
   try {
     const names = new Intl.DisplayNames(['en'], { type: 'language', languageDisplay: 'standard', fallback: 'none' });
     return names.of(tag) || tag;
@@ -241,49 +243,7 @@ function buildPrompt(
   ].join('\n');
 }
 
-/** Reads the entries that are intact when the reply will not parse, so one stray
- *  quote costs a title rather than the row. */
-function salvagePicks(body: string): any[] {
-  const picksAt = body.indexOf('"picks"');
-  const from = picksAt >= 0 ? body.indexOf('[', picksAt) + 1 : 0;
-  if (from <= 0) return [];
-
-  const found: any[] = [];
-  let depth = 0;
-  let start = -1;
-  let inString = false;
-  let escaped = false;
-
-  for (let at = from; at < body.length; at += 1) {
-    const char = body[at];
-
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (char === '\\') escaped = true;
-      else if (char === '"') inString = false;
-      continue;
-    }
-
-    if (char === '"') inString = true;
-    else if (char === '{') {
-      if (depth === 0) start = at;
-      depth += 1;
-    } else if (char === '}') {
-      depth -= 1;
-      if (depth === 0 && start >= 0) {
-        try {
-          found.push(JSON.parse(body.slice(start, at + 1)));
-        } catch { /* one unreadable entry, not a reason to lose the rest */ }
-        start = -1;
-      }
-      if (depth < 0) depth = 0;
-    }
-  }
-
-  return found;
-}
-
-function parsePicks(raw: string): Suggestion[] {
+export function parsePicks(raw: string): Suggestion[] {
   const trimmed = raw.trim().replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();
   const start = trimmed.indexOf('{');
   const end = trimmed.lastIndexOf('}');
@@ -295,7 +255,7 @@ function parsePicks(raw: string): Suggestion[] {
     const parsed = JSON.parse(body);
     entries = Array.isArray(parsed?.picks) ? parsed.picks : [];
   } catch (error: any) {
-    entries = salvagePicks(body);
+    entries = salvageEntries(body);
     logger.warn(`Reply did not parse (${error.message}), salvaged ${entries.length} entries`);
   }
 
@@ -316,7 +276,7 @@ type Genres = { movie: Array<{ id: number; name: string }>; series: Array<{ id: 
 
 /** Search hits carry genre ids, not names. Both lists, since the anime row
  *  resolves films and series alike. */
-async function genreLists(config: any): Promise<Genres> {
+export async function genreLists(config: any): Promise<Genres> {
   const { getGenreList }: any = require('../../lib/getGenreList');
   const language = config?.language || 'en-US';
   try {
@@ -342,7 +302,7 @@ function isAnimeTitle(hit: any, kind: 'movie' | 'series', genres: Genres): boole
   return isAnime(hit, kind === 'series' ? genres.series : genres.movie);
 }
 
-async function resolveSuggestion(pick: Suggestion, config: any, genres: Genres): Promise<any | null> {
+export async function resolveSuggestion(pick: Suggestion, config: any, genres: Genres): Promise<any | null> {
   try {
     const matched = await matchTitle(pick, config);
     const hit = matched?.hit;
@@ -500,6 +460,7 @@ export async function recommend(
       + `${picks.length - wantedShape.length} wrong kind, ${resolved.length} resolved (${viaLumiere} via LumiereDB), `
       + `${resolved.length - rightKind.length} anime-mismatched, ${alreadyWatched} already watched, `
       + `${repeated} repeated, ${kept.length} kept`
+      + (result?.usage?.thinkingTokens ? `, ${result.usage.thinkingTokens} thinking tokens` : '')
     );
     return kept;
   };
@@ -559,4 +520,4 @@ export async function recommend(
   return picks;
 }
 
-module.exports = { recommend, parsePicks, eraBrief, picksKey };
+module.exports = { recommend, parsePicks, eraBrief, picksKey, genreLists, resolveSuggestion, languageName };

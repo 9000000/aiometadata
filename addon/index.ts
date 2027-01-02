@@ -12,8 +12,8 @@ const addon = express();
 //addon.set('trust proxy', true);
 
 const { getCatalog } = require("./lib/getCatalog");
-const { applyCatalogFilters, catalogFiltersActive } = require("./utils/catalogFilters");
-const { cursorKey, cursorAudience, resolveStartPage, fillFilteredPage, fillOnce, isEndOfList, listedTotalOf } = require("./lib/catalogPagination");
+const { applyCatalogFilters, catalogFiltersActive, withUnreleased } = require("./utils/catalogFilters");
+const { cursorKey, cursorAudience, resolveStartPage, fillFilteredPage, fillOnce, pageMarks } = require("./lib/catalogPagination");
 const { registerInProcessRoute } = require("./lib/inProcessRoutes");
 const anilist = require("./lib/anilist");
 const { getSearch } = require("./lib/getSearch");
@@ -37,6 +37,7 @@ const { isLiteMode } = require('./lib/metricsConfig');
 const consola = require('consola');
 const aiCatalogLogger = consola.withTag('AICatalog');
 const { stripReleaseAvailabilityForResponse } = require('./utils/releaseAvailability');
+const { sendJson } = require('./utils/sendJsonText');
 
 const configApi = require('./lib/configApi');
 const database = require('./lib/database');
@@ -330,7 +331,8 @@ async function configLoadRateLimitMiddleware(req, res, next) {
 
 
 const posterCacheConfig = require('./lib/posterCache/config.js');
-const { buildProxyArtUrl, followableFallback, proxyArtUrlVouched } = require('./lib/posterCache/proxyArt.js');
+const { artLink, buildProxyArtUrl, followableFallback, proxyArtUrlVouched } = require('./lib/posterCache/proxyArt.js');
+const { serverRpdbKey, withServerKey } = require('./lib/serverRatingKey');
 const { applyMetaArt } = require('./lib/metaArt');
 const { serveStoreResult, servePassThrough, openArtStream } = require('./lib/posterCache/artProxyServe.js');
 
@@ -588,28 +590,16 @@ const respond = function (req, res, data, opts?) {
 
     const routePath = req.route?.path || '';
     const isCatalogOrMetaRoute = routePath.includes('/catalog/') || routePath.includes('/meta/');
+    // The manifest is stamped with the time and sent no-store, so a custom ETag could never match.
+    const isManifestRoute = routePath.includes('/manifest.json');
 
-    if (!isCatalogOrMetaRoute) {
-      // Preserve rich ETag behavior for non-hot routes (e.g., manifest/debug endpoints).
+    if (!isCatalogOrMetaRoute && !isManifestRoute) {
       const configHash = req.userConfig?.configHash
         || crypto.createHash('md5').update(req.userConfig ? JSON.stringify(req.userConfig) : '').digest('hex').substring(0, 8);
       let etagContent = ADDON_VERSION + JSON.stringify(data) + userUUID + configHash;
 
       if (req.userConfig && req.userConfig.language) {
         etagContent += ':lang:' + req.userConfig.language;
-      }
-
-      if (req.route && req.route.path && req.route.path.includes('/manifest.json')) {
-        etagContent += ':manifest';
-      }
-
-      // Set by the manifest route once the query has been resolved, so the validator
-      // follows the profiles that were actually built rather than the raw query.
-      if (Array.isArray(req.manifestTags) && req.manifestTags.length > 0) {
-        etagContent += ':tags:' + req.manifestTags.map((t) => t.toLowerCase()).join(',');
-      }
-      if (Array.isArray(req.manifestHiddenTags) && req.manifestHiddenTags.length > 0) {
-        etagContent += ':hidden:' + req.manifestHiddenTags.map((t) => t.toLowerCase()).join(',');
       }
 
       const etagHash = crypto.createHash('md5').update(etagContent).digest('hex');
@@ -713,6 +703,10 @@ const respond = function (req, res, data, opts?) {
 
     stripReleaseAvailabilityForResponse(payload);
   }
+  // Jellyfin's in-process reads take the object itself.
+  if (req.params?.forJellyfin !== '1' && payload !== null && typeof payload === 'object' && !ArrayBuffer.isView(payload)) {
+    return sendJson(req, res, payload);
+  }
   res.send(payload);
 };
 
@@ -745,6 +739,7 @@ const respond = function (req, res, data, opts?) {
       sourceCodeUrl: sourceCodeUrl(),
       hasBuiltInTvdb: !!getSetting('BUILT_IN_TVDB_API_KEY'),
       hasBuiltInTmdb: !!getSetting('BUILT_IN_TMDB_API_KEY'),
+      hasBuiltInRpdb: !!getSetting('BUILT_IN_RPDB_API_KEY'),
       hasBuiltInMdblist: !!getSetting('BUILT_IN_MDBLIST_API_KEY'),
       hasBuiltInGemini: !!getSetting('BUILT_IN_GEMINI_API_KEY'),
       aiCustomEndpoint: require('./utils/ai-endpoint').isCustomAiEndpoint(),
@@ -758,6 +753,7 @@ const respond = function (req, res, data, opts?) {
       anilistRequiresAuth: require('./utils/anilistAccess').anilistRequiresAuth(),
       jellyfinEnabled: String(getSetting('JELLYFIN_API_ENABLED') || '').trim().toLowerCase() === 'true',
       jellyfinLiveTv: require('./lib/jellyfin/livetv/gate').liveTvEnabled(),
+      jellyfinPictureUploads: require('./lib/jellyfin/pictures').pictureUploadsEnabled(),
       mediaServerWebhooks: require('./lib/mediaServers').mediaServerWebhooksOffered(),
       notificationLinks: require('./lib/notifications/links').notificationLinksOffered(),
       notificationEpisodes: require('./lib/notifications/links').episodeLinksOffered(),
@@ -2035,19 +2031,14 @@ addon.get("/api/tmdb/discover/reference", async (req, res) => {
       cacheKey,
       async () => {
         const [genresData, languagesData, countriesData, certificationsData, watchRegionsData] = await Promise.all([
-          moviedb.makeTmdbRequest(`/genre/${mediaType}/list`, tmdbApiKey, { language: lang }, 'GET', null, config),
+          mediaType === 'movie' ? moviedb.genreMovieList({ language: lang }, config) : moviedb.genreTvList({ language: lang }, config),
           moviedb.makeTmdbRequest('/configuration/languages', tmdbApiKey, {}, 'GET', null, config),
           moviedb.makeTmdbRequest('/configuration/countries', tmdbApiKey, {}, 'GET', null, config),
           moviedb.makeTmdbRequest(`/certification/${mediaType}/list`, tmdbApiKey, {}, 'GET', null, config),
           moviedb.makeTmdbRequest('/watch/providers/regions', tmdbApiKey, {}, 'GET', null, config),
         ]);
 
-        let genres = Array.isArray(genresData?.genres) ? genresData.genres : [];
-        if (genres.some(genre => !genre?.name) && lang !== 'en-US') {
-          const english = await moviedb.makeTmdbRequest(`/genre/${mediaType}/list`, tmdbApiKey, { language: 'en-US' }, 'GET', null, config);
-          const names = new Map((Array.isArray(english?.genres) ? english.genres : []).map(genre => [genre.id, genre.name]));
-          genres = genres.map(genre => (genre?.name ? genre : { ...genre, name: names.get(genre?.id) ?? '' }));
-        }
+        const genres = Array.isArray(genresData?.genres) ? genresData.genres : [];
         const languages = Array.isArray(languagesData)
           ? languagesData.filter(langItem => !!langItem?.iso_639_1)
           : [];
@@ -4965,6 +4956,7 @@ addon.get("/manifest.json", function (req, res) {
 
 // --- Database-Only Manifest Route ---
 require('./lib/collectionExportRoutes').register(addon);
+require('./lib/handpicked/routes').registerHandpickedRoutes(addon);
 
 const { LRUCache: ManifestLruCache } = require('lru-cache');
 const MANIFEST_L1_CACHE_MAX = 500;
@@ -5010,8 +5002,10 @@ addon.get("/stremio/:userUUID/manifest.json", async function (req, res) {
             return res.status(404).send({ err: "User configuration not found." });
         }
 
-        // Load config from database
-        const config = await database.getUserConfig(userUUID);
+        const config = await loadRouteConfig(userUUID).catch((error) => {
+            if (error?.code === 'CONFIG_NOT_FOUND') return null;
+            throw error;
+        });
         if (!config) {
             consola.debug(`[Manifest] No config found for user: ${userUUID}`);
             res.setHeader('Access-Control-Allow-Origin', '*');
@@ -5031,8 +5025,6 @@ addon.get("/stremio/:userUUID/manifest.json", async function (req, res) {
         const viewerConfig = profile?.id ? scopeConfigToProfile(config, userUUID, profile.id) : undefined;
 
         const { tags, unknown: unknownTags } = resolveManifestTags(config, tagQueryOf(req));
-        req.manifestTags = tags;
-        req.manifestHiddenTags = hiddenTagsOf(req);
         // The cap itself applies to catalog and search requests, not to the manifest.
         // It is resolved here anyway so an install URL can be checked before it is used.
         const installFilters = resolveInstallFilters(config, {
@@ -5090,9 +5082,6 @@ addon.get("/stremio/:userUUID/manifest.json", async function (req, res) {
             require('./lib/stremioEventStatus').noteManifest(userUUID, profile?.id ?? '');
         }
 
-        // Pass config to request object for ETag generation
-        req.userConfig = config;
-        
         // Add configVersion to manifest for cache busting when language changes
         if (config.configVersion) {
             manifest.configVersion = config.configVersion;
@@ -5166,7 +5155,8 @@ const catalogRoute = async function (req, res) {
   }
   const { viewerConfigFor } = require('./lib/accounts');
   // Set only by the Jellyfin server's in-process reads, never from the request.
-  const config = applyRatingOverrides(viewerConfigFor(storedConfig, req.params.accountOwner, id), req, userUUID);
+  const viewerConfig = applyRatingOverrides(viewerConfigFor(storedConfig, req.params.accountOwner, id), req, userUUID);
+  const config = req.params.unreleased === '1' ? withUnreleased(viewerConfig) : viewerConfig;
   config.userUUID = userUUID;
   const { tags: requestTags } = resolveManifestTags(storedConfig, tagQueryOf(req));
 
@@ -5321,6 +5311,7 @@ const catalogRoute = async function (req, res) {
   // Check if user has either RPDB, Top Poster API key, or a custom poster pattern
   const hasRatingPosterKey =
     (config.apiKeys?.rpdb && config.apiKeys.rpdb.trim().length > 0) ||
+    (config.posterRatingProvider === 'rpdb' && serverRpdbKey()) ||
     (config.apiKeys?.topPoster && config.apiKeys.topPoster.trim().length > 0) ||
     (config.customPosterUrlPattern && config.customPosterUrlPattern.trim().length > 0);
 
@@ -5366,11 +5357,11 @@ const catalogRoute = async function (req, res) {
     catalogPageSize = 10;
   } else if (cleanId.startsWith('mal.userlist.') || cleanId === 'mal.suggestions') {
     catalogPageSize = parseInt(process.env.CATALOG_LIST_ITEMS_SIZE || '20');
-  } else if (cleanId.includes('mal.')) {
+  } else if (cleanId.startsWith('mal.')) {
     catalogPageSize = parseInt(process.env.MAL_PAGE_SIZE || '25');
   } else if (cleanId === 'anilist.trending' || cleanId.startsWith('anilist.discover')) {
     catalogPageSize = 50;
-  } else if (cleanId.startsWith('rt.') || cleanId.startsWith('simkl.watchlist.') || cleanId.startsWith('simkl.list.') || cleanId.startsWith('simkl.upnext') || cleanId.startsWith('simkl.dvd.') || cleanId.startsWith('simkl.trending.') || cleanId.startsWith('simkl.recipe.') || cleanId.startsWith('stremthru.') || cleanId.startsWith('mdblist.') || cleanId.startsWith('custom.') || cleanId.startsWith('trakt.') || cleanId.startsWith('anilist.') || cleanId.startsWith('letterboxd.') || cleanId.startsWith('movielens.') || cleanId.startsWith('lumiere.') || cleanId.startsWith('aiom.watchlist.') || cleanId.startsWith('recommendations.') || cleanId.startsWith('publicmetadb.list.') || cleanId.startsWith('publicmetadb.public.') || cleanId === 'publicmetadb.watchlist' || (cleanId.startsWith('tvdb.') && !cleanId.startsWith('tvdb.collection.'))) {
+  } else if (cleanId.startsWith('rt.') || cleanId.startsWith('simkl.watchlist.') || cleanId.startsWith('simkl.list.') || cleanId.startsWith('simkl.upnext') || cleanId.startsWith('simkl.dvd.') || cleanId.startsWith('simkl.trending.') || cleanId.startsWith('simkl.recipe.') || cleanId.startsWith('stremthru.') || cleanId.startsWith('mdblist.') || cleanId.startsWith('custom.') || cleanId.startsWith('trakt.') || cleanId.startsWith('anilist.') || cleanId.startsWith('letterboxd.') || cleanId.startsWith('movielens.') || cleanId.startsWith('lumiere.') || cleanId.startsWith('aiom.watchlist.') || cleanId.startsWith('recommendations.') || cleanId.startsWith('handpicked.') || cleanId.startsWith('publicmetadb.list.') || cleanId.startsWith('publicmetadb.public.') || cleanId === 'publicmetadb.watchlist' || (cleanId.startsWith('tvdb.') && !cleanId.startsWith('tvdb.collection.'))) {
     catalogPageSize = parseInt(process.env.CATALOG_LIST_ITEMS_SIZE || '20');
   } else {
     catalogPageSize = 20;
@@ -5535,7 +5526,6 @@ const catalogRoute = async function (req, res) {
       const { genre: genreName, type_filter } = extraArgs;
       const runCatalogPage = async (page, skipOverride) => {
         let metas = [];
-        let ended = false;
         const args = [actualType, language, page];
         switch (cleanId) {
           case "tmdb.trending":
@@ -5584,13 +5574,10 @@ const catalogRoute = async function (req, res) {
           }
           default: {
             metas = (await getCatalog(actualType, language, page, cleanId, genreName, config, userUUID, false, skipOverride)).metas;
-            ended = isEndOfList(metas);
             break;
           }
       }
-      // Copied out of the array here because the page is cached as JSON, which drops it.
-      const listed = listedTotalOf(metas);
-      return { metas: metas || [], ...(ended ? { endOfList: true } : {}), ...(listed !== undefined ? { listed } : {}) };
+      return { metas: metas || [], ...pageMarks(metas) };
     };
 
     const keyForPage = (page) => {
@@ -5604,8 +5591,9 @@ const catalogRoute = async function (req, res) {
       cacheWrapper(userUUID, keyForPage(page), () => runCatalogPage(page, skipOverride), cacheOptions);
 
     if (catalogFiltersActive({ config, catalogConfig, cleanId }) && req.params.forJellyfin === '1') {
-      const raw = (await readPage(catalogPage, legacySkip))?.metas || [];
-      responseData = { metas: await applyCatalogFilters(raw, { type: actualType, config, catalogConfig, cleanId }), rawLength: raw.length };
+      const read = await readPage(catalogPage, legacySkip);
+      const raw = read?.metas || [];
+      responseData = { metas: await applyCatalogFilters(raw, { type: actualType, config, catalogConfig, cleanId }), rawLength: raw.length, ...(read?.partial ? { partial: true } : {}) };
       filtersAlreadyApplied = true;
     } else if (catalogFiltersActive({ config, catalogConfig, cleanId })) {
       const { accountOwner } = require('./lib/accounts');
@@ -5742,9 +5730,7 @@ const catalogRoute = async function (req, res) {
           } else {
             const resolved = resolveCustomArtUrl(art.posterPattern, ids, itemType, config, { shape: posterShapeOf(meta) });
             if (resolved) {
-              nextPoster = (config.usePosterProxy && proxyId)
-                ? buildProxyArtUrl({ base: `${host}/poster-cache/proxy`, imageClass: 'poster', type: itemType, id: proxyId, fallback: meta.poster, url: resolved })
-                : resolved;
+              nextPoster = artLink({ config, host, imageClass: 'poster', type: itemType, ids, current: meta.poster, resolved });
             }
           }
           if (nextPoster && nextPoster !== meta.poster) {
@@ -5754,10 +5740,8 @@ const catalogRoute = async function (req, res) {
         if (art.backgroundPattern) {
           const resolved = resolveCustomArtUrl(art.backgroundPattern, ids, itemType, config, { shape: 'landscape' });
           if (resolved) {
-            const nextBackground = (config.usePosterProxy && proxyId)
-              ? buildProxyArtUrl({ base: `${host}/poster-cache/proxy`, imageClass: 'background', type: itemType, id: proxyId, fallback: meta.background, url: resolved })
-              : resolved;
-            if (nextBackground !== meta.background) {
+            const nextBackground = artLink({ config, host, imageClass: 'background', type: itemType, ids, current: meta.background, resolved });
+            if (nextBackground !== undefined && nextBackground !== meta.background) {
               cloneMeta().background = nextBackground;
             }
           }
@@ -5765,10 +5749,8 @@ const catalogRoute = async function (req, res) {
         if (art.landscapePattern) {
           const resolved = resolveCustomArtUrl(art.landscapePattern, ids, itemType, config, { shape: 'landscape' });
           if (resolved) {
-            const nextLandscape = (config.usePosterProxy && proxyId)
-              ? buildProxyArtUrl({ base: `${host}/poster-cache/proxy`, imageClass: 'landscape', type: itemType, id: proxyId, fallback: meta.landscapePoster, url: resolved })
-              : resolved;
-            if (nextLandscape !== meta.landscapePoster) {
+            const nextLandscape = artLink({ config, host, imageClass: 'landscape', type: itemType, ids, current: meta.landscapePoster, resolved });
+            if (nextLandscape !== undefined && nextLandscape !== meta.landscapePoster) {
               cloneMeta().landscapePoster = nextLandscape;
             }
           }
@@ -5776,10 +5758,8 @@ const catalogRoute = async function (req, res) {
         if (art.logoPattern) {
           const resolved = resolveCustomArtUrl(art.logoPattern, ids, itemType, config);
           if (resolved) {
-            const nextLogo = (config.usePosterProxy && proxyId)
-              ? buildProxyArtUrl({ base: `${host}/poster-cache/proxy`, imageClass: 'logo', type: itemType, id: proxyId, fallback: meta.logo, url: resolved })
-              : resolved;
-            if (nextLogo !== meta.logo) {
+            const nextLogo = artLink({ config, host, imageClass: 'logo', type: itemType, ids, current: meta.logo, resolved });
+            if (nextLogo !== undefined && nextLogo !== meta.logo) {
               cloneMeta().logo = nextLogo;
             }
           }
@@ -5843,10 +5823,10 @@ const catalogRoute = async function (req, res) {
         : rest;
     }
 
-    // The source's count of the whole list is for Jellyfin reads only.
-    if (req.params.forJellyfin !== '1' && responseData && typeof responseData === 'object' && 'listed' in responseData) {
-      const { listed: _listed, ...withoutListed } = responseData as any;
-      responseData = withoutListed;
+    // What the source said of the whole list is for Jellyfin reads only.
+    if (req.params.forJellyfin !== '1' && responseData && typeof responseData === 'object' && ('listed' in responseData || 'partial' in responseData)) {
+      const { listed: _listed, partial: _partial, ...page } = responseData as any;
+      responseData = page;
     }
 
     if (req.params.forJellyfin !== '1' && Array.isArray(responseData?.metas)) {
@@ -6869,7 +6849,8 @@ const handlePosterProxy = async function (req, res) {
       posterUrl = resolveProxyRatingPosterUrl(type, id, lang, key, fallback);
     }
 
-    if (!posterUrl) {
+    const address = posterUrl && withServerKey(posterUrl, sig);
+    if (!address) {
       return sendFallback();
     }
 
@@ -6879,7 +6860,7 @@ const handlePosterProxy = async function (req, res) {
     if (!bypassed && (isRatingPoster ? isProcessedImageCacheEnabled() : posterCacheConfig.isClassEnabled('poster'))) {
       const posterCacheStore = require('./lib/posterCache/store.js');
       const { fetchImage } = require('./lib/posterCache/upstream.js');
-      const fetchUpstream = (validators) => fetchImage(posterUrl, { allowPrivateHost, validators });
+      const fetchUpstream = (validators) => fetchImage(address, { allowPrivateHost, validators });
       const result = isRatingPoster
         ? await posterCacheStore.getOrFetch('processed', `rating-poster:${posterUrl}`, (validators) => produceProcessedBytes(posterUrl, () => fetchUpstream(validators)))
         : await posterCacheStore.getOrFetch('poster', posterUrl, fetchUpstream);
@@ -6891,7 +6872,7 @@ const handlePosterProxy = async function (req, res) {
       });
     }
 
-    const openUpstream = openArtStream({ url: posterUrl, allowPrivateHost, minContentLength: 100 });
+    const openUpstream = openArtStream({ url: address, allowPrivateHost, minContentLength: 100 });
     await servePassThrough(req, res, {
       imageClass: 'poster',
       url: posterUrl,
@@ -6930,6 +6911,10 @@ function streamArtWithFallback(assetName) {
     if (!customUrl) {
       return followable ? res.redirect(302, followable) : res.status(404).end();
     }
+    const address = withServerKey(customUrl, sig);
+    if (!address) {
+      return followable ? res.redirect(302, followable) : res.status(404).end();
+    }
     const bypassed = posterCacheConfig.isBypassed(customUrl);
     // A property of the URL, not of whether we are storing it — see handlePosterProxy.
     const allowPrivateHost = proxyArtUrlVouched(customUrl, sig);
@@ -6938,7 +6923,7 @@ function streamArtWithFallback(assetName) {
         const posterCacheStore = require('./lib/posterCache/store.js');
         const { fetchImage } = require('./lib/posterCache/upstream.js');
         const result = await posterCacheStore.getOrFetch(assetName, customUrl, (validators) =>
-          fetchImage(customUrl, { allowPrivateHost, validators }));
+          fetchImage(address, { allowPrivateHost, validators }));
         return await serveStoreResult(req, res, {
           imageClass: assetName,
           url: customUrl,
@@ -6948,7 +6933,7 @@ function streamArtWithFallback(assetName) {
       }
 
       // No size floor here: a 1×1 logo is small but legitimate.
-      const openUpstream = openArtStream({ url: customUrl, allowPrivateHost });
+      const openUpstream = openArtStream({ url: address, allowPrivateHost });
       await servePassThrough(req, res, {
         imageClass: assetName,
         url: customUrl,
@@ -7002,6 +6987,8 @@ addon.get("/poster-cache/proxy/landscape/:type/:id", streamArtWithFallback('land
 
 
 // --- Image Processing Routes ---
+addon.get("/api/avatars/:hash", (req, res) => require("./lib/jellyfin/pictures").sendPicture(res, req.path, "public, max-age=31536000, immutable"));
+
 addon.get("/api/image/blur", async function (req, res) {
   const imageUrl = req.query.url;
   if (!imageUrl) { return res.status(400).send('Image URL not provided'); }
@@ -7237,7 +7224,13 @@ function setClientDistCacheHeaders(res, filePath) {
 
 addon.use(favicon(path.join(publicDir, 'favicon.png')));
 addon.use('/configure', express.static(clientDistDir, { setHeaders: setClientDistCacheHeaders }));
-addon.use(express.static(publicDir));
+addon.use(express.static(publicDir, {
+  setHeaders(res, filePath) {
+    if (/\.(png|jpe?g|webp|svg)$/i.test(filePath)) {
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+    }
+  }
+}));
 addon.use(express.static(clientDistDir, { setHeaders: setClientDistCacheHeaders }));
 
 addon.get(require('./lib/dashboardApp').DASHBOARD_APP_MANIFEST, (req, res) => {
@@ -7301,6 +7294,21 @@ addon.get(["/jellyfin-page/:userUUID", "/jellyfin-page/:userUUID/{*page}"], (req
     res.type('html').send(html);
   } catch (error) {
     consola.error('[Own Page] Page failed:', error);
+    res.status(500).send('The page could not be loaded');
+  }
+});
+
+// Where an invited person chooses the password of their profile. The page fetches nothing until the link's secret is sent.
+addon.get("/join/:slug", (req, res) => {
+  try {
+    const html = fs.readFileSync(clientIndexPath, 'utf8')
+      .replace(/<title>.*?<\/title>/, '<title>Your profile</title>')
+      .replace('</head>', '    <meta name="robots" content="noindex" />\n  <script>window.JOIN_MODE = true;</script>\n</head>');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.type('html').send(html);
+  } catch (error) {
+    consola.error('[Join] Page failed:', error);
     res.status(500).send('The page could not be loaded');
   }
 });
@@ -7609,6 +7617,21 @@ addon.delete('/api/config/delete-user/:userUUID', async (req, res) => {
 // --- Change the configuration password ---
 const CONFIG_PASSWORD_MIN = 6;
 const CONFIG_PASSWORD_MAX = 200;
+// The configurations this browser is signed in to, for a configure page whose address names none.
+addon.get('/api/config/sessions', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const configs: Array<{ userUUID: string; label: string }> = [];
+    for (const userUUID of await require('./lib/configSession').heldConfigs(req, res)) {
+      const config = await database.getUserConfig(userUUID).catch(() => null);
+      if (config) configs.push({ userUUID, label: String(config.addonName || '').trim() || userUUID.slice(0, 8) });
+    }
+    res.json({ configs });
+  } catch (error) {
+    res.status(500).json({ error: 'Could not read the sign-ins on this device' });
+  }
+});
+
 // Forgets this device for the configuration; the configuration and its password are untouched.
 addon.delete('/api/config/session/:userUUID', async (req, res) => {
   await require('./lib/configSession').closeConfigSession(req, res, String(req.params.userUUID || ''));
@@ -9016,19 +9039,7 @@ addon.post("/api/dashboard/maintenance/execute", requireDashboardAdmin, async (r
     let result: any = { success: false, message: '' };
     
     // Handle maintenance tasks
-    if (taskId === 1) { // Clear expired cache entries
-      if (action === 'restart' || action === 'enable') {
-        try {
-          const dashboardApi = getDashboardAPI();
-          result = await dashboardApi.clearExpiredCacheEntries();
-        } catch (error) {
-          consola.error('[Maintenance Task] Error clearing expired cache:', error);
-          result = { success: false, message: `Failed to clear expired cache: ${error.message}` };
-        }
-      } else if (action === 'stop') {
-        result = { success: true, message: 'Cache cleanup task completed' };
-      }
-    } else if (taskId === 2) { // Update anime-list XML
+    if (taskId === 2) { // Update anime-list XML
       if (action === 'restart' || action === 'enable') {
         try {
           const { forceUpdateAnimeListXml } = require('./lib/anime-list-mapper');
@@ -9149,27 +9160,7 @@ addon.post("/api/dashboard/maintenance/execute", requireDashboardAdmin, async (r
         const { stopComprehensiveWarming } = require('./lib/comprehensiveCatalogWarmer');
         result = stopComprehensiveWarming();
       }
-    } else if (taskId === 10) { // Cache Cleanup Scheduler Control
-      const { getCacheCleanupScheduler } = require('./lib/cacheCleanupScheduler');
-      const scheduler = getCacheCleanupScheduler();
-      
-      if (action === 'restart' || action === 'enable') {
-        if (scheduler) {
-          scheduler.start();
-          result = { success: true, message: 'Cache cleanup scheduler started' };
-        } else {
-          result = { success: false, message: 'Cache cleanup scheduler not available' };
-        }
-      } else if (action === 'stop') {
-        if (scheduler) {
-          scheduler.stop();
-          result = { success: true, message: 'Cache cleanup scheduler stopped' };
-        } else {
-          result = { success: false, message: 'Cache cleanup scheduler not available' };
-        }
-      }
     } else {
-      // Handle other maintenance tasks (cache cleanup, etc.)
       result = { success: false, message: 'Task execution not implemented yet' };
     }
     

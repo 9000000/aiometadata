@@ -9,15 +9,30 @@ import { DatabaseCore, PLAYSTATE_KEY_BATCH } from './databaseCore';
 
 const logger = consola.withTag('Database');
 
+const PICTURE_IN_USE = `EXISTS (
+  SELECT 1 FROM user_configs c WHERE c.user_uuid = profile_pictures.user_uuid AND CAST(c.config_data AS TEXT) LIKE '%' || profile_pictures.hash || '%'
+)`;
+
+export interface MarkRow {
+  person: string;
+  title_key: string;
+  mark: string;
+  title: string;
+  year: number | null;
+}
+
 export class FeatureDatabase extends DatabaseCore {
   protected async deleteFeatureData(userUUID: string): Promise<void> {
     await this.deleteCalendarFeed(userUUID, null).catch(() => undefined);
+    await this.deleteUnusedPictures(userUUID, Date.now() + 1).catch(() => undefined);
     await this.deletePushSubscriptions(userUUID).catch(() => undefined);
     await this.deleteTrackerMatches(userUUID).catch(() => undefined);
     await this.deleteLeftOut(userUUID).catch(() => undefined);
     await this.deleteHistoryImport(userUUID).catch(() => undefined);
     await this.deleteTrackerTrail(userUUID).catch(() => undefined);
     await this.deleteYearReviews(userUUID).catch(() => undefined);
+    await this.deleteHandpicked(userUUID).catch(() => undefined);
+    await this.runQuery(`DELETE FROM jellyfin_own_sign_ins WHERE user_uuid = ${this.type === 'sqlite' ? '?' : '$1'}`, [userUUID]).catch(() => undefined);
     await this.deleteViewingData(userUUID).catch((error: any) =>
       logger.error(`Viewing data of ${userUUID} was not fully deleted: ${error?.message || error}`)
     );
@@ -823,6 +838,105 @@ export class FeatureDatabase extends DatabaseCore {
     return Number(result?.changes ?? result?.rowCount ?? 0) > 0;
   }
 
+  async listOwnSignIns(userUUID: string): Promise<any[]> {
+    return this.allPrimaryQuery(`SELECT * FROM jellyfin_own_sign_ins WHERE user_uuid = ${this.type === 'sqlite' ? '?' : '$1'}`, [userUUID]);
+  }
+
+  async getOwnSignIn(userUUID: string, profileId: string): Promise<any | null> {
+    const where = this.type === 'sqlite' ? 'user_uuid = ? AND profile_id = ?' : 'user_uuid = $1 AND profile_id = $2';
+    return (await this.allPrimaryQuery(`SELECT * FROM jellyfin_own_sign_ins WHERE ${where}`, [userUUID, profileId]))[0] ?? null;
+  }
+
+  async getOwnSignInBySlug(slug: string): Promise<any | null> {
+    return (await this.allPrimaryQuery(`SELECT * FROM jellyfin_own_sign_ins WHERE slug = ${this.type === 'sqlite' ? '?' : '$1'}`, [slug]))[0] ?? null;
+  }
+
+  /** A new invite replaces the open one and leaves the password as it is; the address stays the person's own. */
+  async saveInvite(userUUID: string, profileId: string, slug: string, secret: string, expires: number): Promise<void> {
+    const values = this.type === 'sqlite' ? '?, ?, ?, ?, ?' : '$1, $2, $3, $4, $5';
+    await this.runQuery(
+      `INSERT INTO jellyfin_own_sign_ins (user_uuid, profile_id, slug, invite_secret, invite_expires) VALUES (${values})
+       ON CONFLICT (user_uuid, profile_id) DO UPDATE SET invite_secret = excluded.invite_secret, invite_expires = excluded.invite_expires`,
+      [userUUID, profileId, slug, secret, expires]
+    );
+  }
+
+  async cancelInvite(userUUID: string, profileId: string): Promise<void> {
+    const where = this.type === 'sqlite' ? 'user_uuid = ? AND profile_id = ?' : 'user_uuid = $1 AND profile_id = $2';
+    await this.runQuery(`UPDATE jellyfin_own_sign_ins SET invite_secret = NULL, invite_expires = NULL WHERE ${where}`, [userUUID, profileId]);
+    await this.runQuery(`DELETE FROM jellyfin_own_sign_ins WHERE ${where} AND password_hash IS NULL`, [userUUID, profileId]);
+  }
+
+  /** Uses an invite up and stores the password, in one step so a link opened twice works once. */
+  async takeInvite(slug: string, secret: string, passwordHash: string, now: number): Promise<boolean> {
+    const query = this.type === 'sqlite'
+      ? 'UPDATE jellyfin_own_sign_ins SET password_hash = ?, joined_at = ?, invite_secret = NULL, invite_expires = NULL WHERE slug = ? AND invite_secret = ? AND invite_expires > ?'
+      : 'UPDATE jellyfin_own_sign_ins SET password_hash = $1, joined_at = $2, invite_secret = NULL, invite_expires = NULL WHERE slug = $3 AND invite_secret = $4 AND invite_expires > $5';
+    const result = await this.runQuery(query, [passwordHash, now, slug, secret, now]);
+    return Number(result?.changes ?? result?.rowCount ?? 0) > 0;
+  }
+
+  async deleteOwnSignIn(userUUID: string, profileId: string): Promise<void> {
+    const where = this.type === 'sqlite' ? 'user_uuid = ? AND profile_id = ?' : 'user_uuid = $1 AND profile_id = $2';
+    await this.runQuery(`DELETE FROM jellyfin_own_sign_ins WHERE ${where}`, [userUUID, profileId]);
+  }
+
+  /** Devices still signed in, by the user they are signed in as. */
+  async countJellyfinTokens(userUUID: string, usedSince: number): Promise<Record<string, number>> {
+    const where = this.type === 'sqlite' ? 'user_uuid = ? AND last_used_at >= ?' : 'user_uuid = $1 AND last_used_at >= $2';
+    const rows = await this.allPrimaryQuery(`SELECT profile_id, COUNT(*) AS held FROM jellyfin_tokens WHERE ${where} GROUP BY profile_id`, [userUUID, usedSince]);
+    return Object.fromEntries(rows.map((row: any) => [row.profile_id ?? '', Number(row.held) || 0]));
+  }
+
+  async listHandpickedLists(userUUID: string): Promise<any[]> {
+    return this.allPrimaryQuery(`SELECT id, data, updated_at FROM handpicked_lists WHERE user_uuid = ${this.type === 'sqlite' ? '?' : '$1'} ORDER BY updated_at DESC`, [userUUID]);
+  }
+
+  async getHandpickedList(userUUID: string, id: string): Promise<any | null> {
+    const query = this.type === 'sqlite'
+      ? 'SELECT id, data, updated_at FROM handpicked_lists WHERE user_uuid = ? AND id = ?'
+      : 'SELECT id, data, updated_at FROM handpicked_lists WHERE user_uuid = $1 AND id = $2';
+    return (await this.allPrimaryQuery(query, [userUUID, id]))[0] ?? null;
+  }
+
+  async saveHandpickedList(userUUID: string, id: string, data: string, updatedAt: number): Promise<void> {
+    const query = this.type === 'sqlite'
+      ? 'INSERT INTO handpicked_lists (user_uuid, id, data, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (user_uuid, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at'
+      : 'INSERT INTO handpicked_lists (user_uuid, id, data, updated_at) VALUES ($1, $2, $3, $4) ON CONFLICT (user_uuid, id) DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at';
+    await this.runQuery(query, [userUUID, id, data, updatedAt]);
+  }
+
+  async deleteHandpickedList(userUUID: string, id: string): Promise<void> {
+    const query = this.type === 'sqlite'
+      ? 'DELETE FROM handpicked_lists WHERE user_uuid = ? AND id = ?'
+      : 'DELETE FROM handpicked_lists WHERE user_uuid = $1 AND id = $2';
+    await this.runQuery(query, [userUUID, id]);
+  }
+
+  async listHandpickedMarks(userUUID: string): Promise<MarkRow[]> {
+    return this.allPrimaryQuery(`SELECT person, title_key, mark, title, year FROM handpicked_seen WHERE user_uuid = ${this.type === 'sqlite' ? '?' : '$1'} ORDER BY marked_at DESC`, [userUUID]);
+  }
+
+  /** A title marked as seen or refused in the picked lists; no mark takes it back. */
+  async setHandpickedMark(userUUID: string, person: string, titleKey: string, mark: string | null, title: string, year: number | null, markedAt: number): Promise<void> {
+    if (!mark) {
+      await this.runQuery(this.type === 'sqlite'
+        ? 'DELETE FROM handpicked_seen WHERE user_uuid = ? AND person = ? AND title_key = ?'
+        : 'DELETE FROM handpicked_seen WHERE user_uuid = $1 AND person = $2 AND title_key = $3', [userUUID, person, titleKey]);
+      return;
+    }
+    const query = this.type === 'sqlite'
+      ? 'INSERT INTO handpicked_seen (user_uuid, person, title_key, mark, title, year, marked_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_uuid, person, title_key) DO UPDATE SET mark = excluded.mark, marked_at = excluded.marked_at'
+      : 'INSERT INTO handpicked_seen (user_uuid, person, title_key, mark, title, year, marked_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (user_uuid, person, title_key) DO UPDATE SET mark = EXCLUDED.mark, marked_at = EXCLUDED.marked_at';
+    await this.runQuery(query, [userUUID, person, titleKey, mark, title, year, markedAt]);
+  }
+
+  async deleteHandpicked(userUUID: string): Promise<void> {
+    const at = this.type === 'sqlite' ? '?' : '$1';
+    await this.runQuery(`DELETE FROM handpicked_lists WHERE user_uuid = ${at}`, [userUUID]);
+    await this.runQuery(`DELETE FROM handpicked_seen WHERE user_uuid = ${at}`, [userUUID]);
+  }
+
   /** The runtimes listPlayedForProfile would give for these videos, read by key. */
   async listPlayedRuntimes(userUUID: string, profile: string, videoIds: string[]): Promise<Array<{ video_id: string; runtime_ms: number }>> {
     const sqlite = this.type === 'sqlite';
@@ -892,6 +1006,37 @@ export class FeatureDatabase extends DatabaseCore {
       ? 'DELETE FROM jellyfin_calendar_feeds WHERE user_uuid = ? AND profile = ?'
       : 'DELETE FROM jellyfin_calendar_feeds WHERE user_uuid = $1 AND profile = $2';
     await this.runQuery(query, [userUUID, profile]);
+  }
+
+  async savePicture(userUUID: string, hash: string, mime: string, data: string): Promise<void> {
+    const values = this.type === 'sqlite' ? '?, ?, ?, ?, ?' : '$1, $2, $3, $4, $5';
+    await this.runQuery(
+      `INSERT INTO profile_pictures (user_uuid, hash, mime, data, used_at) VALUES (${values})
+       ON CONFLICT (user_uuid, hash) DO UPDATE SET used_at = EXCLUDED.used_at`,
+      [userUUID, hash, mime, data, Date.now()]
+    );
+  }
+
+  async adoptPicture(userUUID: string, hash: string): Promise<boolean> {
+    const picture = await this.getPicture(hash);
+    if (!picture) return false;
+    await this.savePicture(userUUID, hash, picture.mime, picture.data);
+    return true;
+  }
+
+  async getPicture(hash: string): Promise<{ mime: string; data: string } | null> {
+    const [row] = await this.allPrimaryQuery(`SELECT mime, data FROM profile_pictures WHERE hash = ${this.type === 'sqlite' ? '?' : '$1'} LIMIT 1`, [hash]);
+    return row ?? null;
+  }
+
+  async notePicturesUsed(userUUID: string): Promise<void> {
+    const [time, uuid] = this.type === 'sqlite' ? ['?', '?'] : ['$1', '$2'];
+    await this.runQuery(`UPDATE profile_pictures SET used_at = ${time} WHERE user_uuid = ${uuid} AND ${PICTURE_IN_USE}`, [Date.now(), userUUID]);
+  }
+
+  async deleteUnusedPictures(userUUID: string, before: number): Promise<void> {
+    const [uuid, time] = this.type === 'sqlite' ? ['?', '?'] : ['$1', '$2'];
+    await this.runQuery(`DELETE FROM profile_pictures WHERE user_uuid = ${uuid} AND used_at < ${time} AND NOT ${PICTURE_IN_USE}`, [userUUID, before]);
   }
 
   async getPushKeys(): Promise<{ publicKey: string; privateKey: string } | null> {
@@ -1078,6 +1223,33 @@ export class FeatureDatabase extends DatabaseCore {
 }
 
 const FEATURE_SQLITE_TABLES = [
+      `CREATE TABLE IF NOT EXISTS jellyfin_own_sign_ins (
+        user_uuid TEXT NOT NULL,
+        profile_id TEXT NOT NULL,
+        slug TEXT NOT NULL UNIQUE,
+        password_hash TEXT,
+        invite_secret TEXT,
+        invite_expires INTEGER,
+        joined_at INTEGER,
+        PRIMARY KEY (user_uuid, profile_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS handpicked_lists (
+        user_uuid TEXT NOT NULL,
+        id TEXT NOT NULL,
+        data TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (user_uuid, id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS handpicked_seen (
+        user_uuid TEXT NOT NULL,
+        person TEXT NOT NULL,
+        title_key TEXT NOT NULL,
+        mark TEXT NOT NULL,
+        title TEXT NOT NULL,
+        year INTEGER,
+        marked_at INTEGER NOT NULL,
+        PRIMARY KEY (user_uuid, person, title_key)
+      )`,
       `CREATE TABLE IF NOT EXISTS tracker_activity (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         source_key TEXT NOT NULL,
@@ -1168,6 +1340,15 @@ const FEATURE_SQLITE_TABLES = [
         PRIMARY KEY (series_id, season, episode, kind)
       )`,
       `CREATE INDEX IF NOT EXISTS idx_jellyfin_fingerprints_updated ON jellyfin_fingerprints(updated_at)`,
+      `CREATE TABLE IF NOT EXISTS profile_pictures (
+        user_uuid TEXT NOT NULL,
+        hash TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        data TEXT NOT NULL,
+        used_at INTEGER NOT NULL,
+        PRIMARY KEY (user_uuid, hash)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_profile_pictures_hash ON profile_pictures(hash)`,
       `CREATE TABLE IF NOT EXISTS jellyfin_calendar_feeds (
         user_uuid TEXT NOT NULL,
         profile TEXT NOT NULL DEFAULT '',
@@ -1216,6 +1397,33 @@ const FEATURE_SQLITE_TABLES = [
     ];
 
 const FEATURE_POSTGRES_TABLES = [
+      `CREATE TABLE IF NOT EXISTS jellyfin_own_sign_ins (
+        user_uuid VARCHAR(64) NOT NULL,
+        profile_id VARCHAR(64) NOT NULL,
+        slug VARCHAR(64) NOT NULL UNIQUE,
+        password_hash TEXT,
+        invite_secret TEXT,
+        invite_expires BIGINT,
+        joined_at BIGINT,
+        PRIMARY KEY (user_uuid, profile_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS handpicked_lists (
+        user_uuid VARCHAR(64) NOT NULL,
+        id VARCHAR(64) NOT NULL,
+        data TEXT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        PRIMARY KEY (user_uuid, id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS handpicked_seen (
+        user_uuid VARCHAR(64) NOT NULL,
+        person VARCHAR(64) NOT NULL,
+        title_key VARCHAR(64) NOT NULL,
+        mark VARCHAR(64) NOT NULL,
+        title TEXT NOT NULL,
+        year INTEGER,
+        marked_at BIGINT NOT NULL,
+        PRIMARY KEY (user_uuid, person, title_key)
+      )`,
       `CREATE TABLE IF NOT EXISTS tracker_activity (
         id BIGSERIAL PRIMARY KEY,
         source_key VARCHAR(64) NOT NULL,
@@ -1306,6 +1514,15 @@ const FEATURE_POSTGRES_TABLES = [
         PRIMARY KEY (series_id, season, episode, kind)
       )`,
       `CREATE INDEX IF NOT EXISTS idx_jellyfin_fingerprints_updated ON jellyfin_fingerprints(updated_at)`,
+      `CREATE TABLE IF NOT EXISTS profile_pictures (
+        user_uuid VARCHAR(64) NOT NULL,
+        hash VARCHAR(64) NOT NULL,
+        mime VARCHAR(32) NOT NULL,
+        data TEXT NOT NULL,
+        used_at BIGINT NOT NULL,
+        PRIMARY KEY (user_uuid, hash)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_profile_pictures_hash ON profile_pictures(hash)`,
       `CREATE TABLE IF NOT EXISTS jellyfin_calendar_feeds (
         user_uuid VARCHAR(64) NOT NULL,
         profile TEXT NOT NULL DEFAULT '',

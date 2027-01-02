@@ -95,9 +95,9 @@ let dispatcher: any;
 if (SOCKS_PROXY_URL) {
   try {
     const proxyUrlObj = new URL(SOCKS_PROXY_URL);
-    if (proxyUrlObj.protocol === 'socks5:' || proxyUrlObj.protocol === 'socks4:') {
+    if (proxyUrlObj.protocol === 'socks5:') {
       dispatcher = socksProxyDispatcher(proxyUrlObj);
-      consola.info(`[TMDB] SOCKS proxy is enabled for undici via fetch-socks.`);
+      consola.info(`[TMDB] SOCKS proxy is enabled for undici.`);
     } else {
       console.error(`[TMDB] Unsupported proxy protocol: ${proxyUrlObj.protocol}. Falling back.`);
       dispatcher = null;
@@ -534,6 +534,14 @@ export async function tvInfo(params: any, config: UserConfig) {
   );
 }
 
+export async function alternativeTitles(kind: 'movie' | 'tv', id: number | string, config: UserConfig): Promise<string[]> {
+  const found = await cachedTmdb(`tmdb:${kind}:alternative_titles:${id}`, () =>
+    makeTmdbRequest(`/${kind}/${id}/alternative_titles`, getApiKey(config), {}, 'GET', null, config),
+    tmdbApiTtl()
+  );
+  return (found?.titles ?? found?.results ?? []).map((one: any) => one?.title).filter(Boolean);
+}
+
 export async function movieRecommendations(params: any, config: UserConfig) {
   const { id, ...queryParams } = params;
   const normalizedQueryParams = normalizeTmdbCacheQueryParams(queryParams);
@@ -763,24 +771,39 @@ export async function searchCompany(params: any, config: UserConfig) {
   return makeTmdbRequest('/search/company', getApiKey(config), params, 'GET', null, config);
 }
 
-export async function genreMovieList(params: any, config: UserConfig) {
-  const language = params.language || 'en';
-  return cacheWrapGlobal(`tmdb:genre:movie:${language}`, () =>
-    makeTmdbRequest('/genre/movie/list', getApiKey(config), params, 'GET', null, config)
-      .then(normalizeTmdbGenreListForCache),
+/** TMDB answers with null names for a language it has not translated; those come from the English list. */
+async function fetchGenreList(kind: 'movie' | 'tv', params: any, config: UserConfig): Promise<any> {
+  const list = await makeTmdbRequest(`/genre/${kind}/list`, getApiKey(config), params, 'GET', null, config)
+    .then(normalizeTmdbGenreListForCache);
+  if (allGenresNamed(list?.genres)) return list;
+
+  const english = params.language === 'en-US' ? null : await genreList(kind, { language: 'en-US' }, config);
+  const names = new Map<number, string>((english?.genres ?? []).map((genre: any) => [genre.id, genre.name]));
+  const genres = list.genres
+    .map((genre: any) => (genre?.name ? genre : { ...genre, name: names.get(genre?.id) }))
+    .filter((genre: any) => genre.name);
+  return { ...list, genres };
+}
+
+export function allGenresNamed(genres: any): boolean {
+  return !Array.isArray(genres) || genres.every((genre) => genre?.name);
+}
+
+async function genreList(kind: 'movie' | 'tv', params: any, config: UserConfig): Promise<any> {
+  return cacheWrapGlobal(
+    `tmdb:genre:${kind}:${params.language || 'en'}`,
+    () => fetchGenreList(kind, params, config),
     30 * 24 * 60 * 60,
-    { upstream: true }
+    { upstream: true, accept: (saved: any) => allGenresNamed(saved?.genres) }
   );
 }
 
+export async function genreMovieList(params: any, config: UserConfig) {
+  return genreList('movie', params, config);
+}
+
 export async function genreTvList(params: any, config: UserConfig) {
-  const language = params.language || 'en';
-  return cacheWrapGlobal(`tmdb:genre:tv:${language}`, () =>
-    makeTmdbRequest('/genre/tv/list', getApiKey(config), params, 'GET', null, config)
-      .then(normalizeTmdbGenreListForCache),
-    30 * 24 * 60 * 60,
-    { upstream: true }
-  );
+  return genreList('tv', params, config);
 }
 
 export async function requestToken(config: UserConfig) { 
@@ -1246,6 +1269,7 @@ module.exports = {
   hasTmdbKey,
   tmdbKeyId,
   makeTmdbRequest,
+  alternativeTitles,
   movieRecommendations,
   tvRecommendations,
   movieInfo,
@@ -1268,6 +1292,7 @@ module.exports = {
   trending,
   genreMovieList,
   genreTvList,
+  allGenresNamed,
   requestToken,
   sessionId,
   getAccountDetails,

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later WITH AdditionRef-AIOMetadata-FSL-linking
 // Copyright (C) 2021-2026 cedya77 and AIOMetadata contributors, see NOTICE
 import { LRUCache } from 'lru-cache';
-import { readsBySeason, seasonNumberingProfile, withEpisodeOrder } from '../utils/episodeOrder';
+import { episodeOrdersProfile, readsBySeason, seasonNumberingProfile, withEpisodeOrder } from '../utils/episodeOrder';
 import { applyContentRatingProjection, ratingLinkNames, stripRatingLinks } from '../utils/contentRating';
 import { applySeasonNumberingProjection, predatesSeasonNumbering } from './seasonNumberingProjection';
 import type { MetaHashEntry } from './metaHashStore';
+import { originalIdOf } from './collectionBuilder/catalogCopy';
 const redis: any = require('./redisClient');
 const { loadConfigFromDatabase }: any = require('./configApi');
 const consola: any = require('consola');
@@ -21,6 +22,8 @@ const { readHeldHash, readHeldHashParsed, readHeldAlias, readHeldPage, markUnset
 const {
   canonicalizeLinksForCache,
   applyLinksUserScopeProjection,
+  discoverManifestFor,
+  scopeLinksToManifest,
 }: any = require('./linkProjection');
 const {
   applyImdbRatingProjection,
@@ -67,7 +70,7 @@ function parsePositiveIntEnv(envValue: any, defaultValue: number, minValue: numb
 
 const { withEpoch, withGlobalEpoch }: any = require('./cacheEpoch');
 const { clampTtlToWarmWindow }: any = require('./catalogWarmWindow');
-const { endPageTtlSeconds }: any = require('./catalogPagination');
+const { endPageTtlSeconds, PARTIAL_LIST_TTL }: any = require('./catalogPagination');
 const { clampMetaTtlToAirWindow }: any = require('./metaAirWindow');
 const {
   isRefreshAheadEnabled,
@@ -796,7 +799,13 @@ async function cacheWrapGlobalInternal(key: string, method: () => Promise<any>, 
         }
 
         if (result !== null && result !== undefined) {
-          await redis.set(versionedKey, await encodeCachePayload(result), 'EX', finalTtl);
+          try {
+            await redis.set(versionedKey, await encodeCachePayload(result), 'EX', finalTtl);
+          } catch (err: any) {
+            if (!options.returnUnsaved) throw err;
+            updateCacheHealth(versionedKey, 'error', false);
+            globalCacheLogger.warn(`Redis SET error for key ${versionedKey}:`, err.message);
+          }
         }
       } else {
         globalCacheLogger.debug(`[Global-Cache] Skipping cache for ${versionedKey} (TTL: 0)`);
@@ -869,7 +878,7 @@ function getCatalogContentScope(idOnly: string, catalogType: string, config: any
   if (idOnly.startsWith('simkl.watchlist.all.')) return 'mixed';
 
   if (idOnly === 'mdblist.upnext') return 'series';
-  if (idOnly === 'mdblist.watchlist') return 'mixed';
+  if (['mdblist.watchlist', 'mdblist.favorites', 'mdblist.favorites.anime'].includes(originalIdOf(idOnly))) return 'mixed';
 
   if (idOnly.startsWith('letterboxd.')) return 'mixed';
   if (idOnly === 'publicmetadb.upnext') return 'series';
@@ -934,10 +943,16 @@ function animeOverrideKeyParts(config: any): any {
   };
 }
 
+const ANIME_ID_PREFIXES = ['mal', 'kitsu', 'anilist', 'anidb'];
+
+/** The only thing a meta's cache profile takes from its id: whether the id names an anime. */
+function isAnimeMetaId(metaId: string, type: string | null): boolean {
+  return type === 'anime' || ANIME_ID_PREFIXES.includes(metaId.split(':')[0]);
+}
+
 function getMetaCacheContext(config: any, metaId: string, type: string | null, useShowPoster: boolean = false): any {
   const [prefix] = metaId.split(':');
-  const animePrefixes = ['mal', 'kitsu', 'anilist', 'anidb'];
-  const isAnime = type === 'anime' || animePrefixes.includes(prefix);
+  const isAnime = isAnimeMetaId(metaId, type);
   const contentType = isAnime ? 'anime' : type;
 
   const base = {
@@ -1041,15 +1056,23 @@ function hashProfile(profile: any): string {
 
 function getMetaSmartLockContextHash(config: any, metaId: string, type: string | null, includeVideos: boolean, useShowPoster: boolean): string {
   const seasonNumbering = seasonNumberingProfile(config);
+  const episodeOrders = episodeOrdersProfile(config);
+  const cacheContext = getMetaCacheContext(config, metaId, type, useShowPoster);
+  // A show under any id can map to an anime; where the context holds these settings already, its keys stay.
+  const { skipFiller, skipRecap, allowEpisodeMarking } = type === 'movie' || cacheContext.videoOptions.mal ? {} as any : config.mal ?? {};
   return hashConfig({
-    cacheContext: getMetaCacheContext(config, metaId, type, useShowPoster),
+    cacheContext,
     overviewLanguage: (config.overviewLanguage && config.overviewLanguage !== 'auto') || config.language || 'en-US',
     projection: {
       blurThumbs: config.blurThumbs || false,
       displayAgeRating: config.displayAgeRating || false,
       ...(config.animeEpisodeDates && config.animeEpisodeDates !== 'provider' ? { animeEpisodeDates: config.animeEpisodeDates } : {}),
       ...(config.mal?.skipMixedFiller ? { skipMixedFiller: true } : {}),
+      ...(skipFiller ? { skipFiller: true } : {}),
+      ...(skipRecap ? { skipRecap: true } : {}),
+      ...(allowEpisodeMarking ? { allowEpisodeMarking: true } : {}),
       ...(seasonNumbering ? { seasonNumbering } : {}),
+      ...(episodeOrders ? { episodeOrders } : {}),
     },
     includeVideos: !!includeVideos,
   });
@@ -1087,7 +1110,48 @@ function buildMetaAliasCacheKey({ config, metaId, type, useShowPoster = false }:
   return `meta-alias:${hashProfile(profile)}:${metaId}`;
 }
 
+type MetaProfileHashes = { common: string; poster: string; background: string; logo: string; videos: string };
+
+// The hashes depend only on the config and the kind of title, so each config
+// object works them out once. Configs are replaced, never edited in place.
+const metaProfileHashMemo = new WeakMap<object, Map<string, MetaProfileHashes>>();
+
+function metaProfileHashes(config: any, metaId: string, type: string | null, useShowPoster: boolean): MetaProfileHashes {
+  const variant = `${JSON.stringify(type)}\u0000${isAnimeMetaId(metaId, type) ? 1 : 0}\u0000${useShowPoster ? 1 : 0}`;
+  let byVariant = metaProfileHashMemo.get(config);
+  const held = byVariant?.get(variant);
+  if (held) return held;
+  const hashes = computeMetaProfileHashes(config, metaId, type, useShowPoster);
+  if (!byVariant) {
+    byVariant = new Map();
+    metaProfileHashMemo.set(config, byVariant);
+  }
+  byVariant.set(variant, hashes);
+  return hashes;
+}
+
 function buildMetaComponentCacheKeys({ config, metaId, type, useShowPoster = false }: { config: any; metaId: string; type: string | null; useShowPoster?: boolean }): Record<string, string> {
+  const hashes = config && typeof config === 'object'
+    ? metaProfileHashes(config, metaId, type, useShowPoster)
+    : computeMetaProfileHashes(config, metaId, type, useShowPoster);
+  return {
+    basic: `meta-basic:${hashes.common}:${metaId}`,
+    poster: `meta-poster:${hashes.poster}:${metaId}`,
+    rawPoster: `meta-raw-poster:${hashes.poster}:${metaId}`,
+    background: `meta-background:${hashes.background}:${metaId}`,
+    landscapePoster: `meta-landscape-poster:${hashes.background}:${metaId}`,
+    logo: `meta-logo:${hashes.logo}:${metaId}`,
+    videos: `meta-videos:${hashes.videos}:${metaId}`,
+    cast: `meta-cast:${hashes.common}:${metaId}`,
+    director: `meta-director:${hashes.common}:${metaId}`,
+    writer: `meta-writer:${hashes.common}:${metaId}`,
+    links: `meta-links:${hashes.common}:${metaId}`,
+    trailers: `meta-trailers:${hashes.common}:${metaId}`,
+    extras: `meta-extras:${hashes.common}:${metaId}`,
+  };
+}
+
+function computeMetaProfileHashes(config: any, metaId: string, type: string | null, useShowPoster: boolean): MetaProfileHashes {
   const ctx = getMetaCacheContext(config, metaId, type, useShowPoster);
   const commonProvider = {
     ...metaIdentityProfile(ctx, config),
@@ -1120,21 +1184,7 @@ function buildMetaComponentCacheKeys({ config, metaId, type, useShowPoster = fal
     videoOptions: ctx.videoOptions,
   });
 
-  return {
-    basic: `meta-basic:${commonHash}:${metaId}`,
-    poster: `meta-poster:${posterHash}:${metaId}`,
-    rawPoster: `meta-raw-poster:${posterHash}:${metaId}`,
-    background: `meta-background:${backgroundHash}:${metaId}`,
-    landscapePoster: `meta-landscape-poster:${backgroundHash}:${metaId}`,
-    logo: `meta-logo:${logoHash}:${metaId}`,
-    videos: `meta-videos:${videosHash}:${metaId}`,
-    cast: `meta-cast:${commonHash}:${metaId}`,
-    director: `meta-director:${commonHash}:${metaId}`,
-    writer: `meta-writer:${commonHash}:${metaId}`,
-    links: `meta-links:${commonHash}:${metaId}`,
-    trailers: `meta-trailers:${commonHash}:${metaId}`,
-    extras: `meta-extras:${commonHash}:${metaId}`,
-  };
+  return { common: commonHash, poster: posterHash, background: backgroundHash, logo: logoHash, videos: videosHash };
 }
 
 // Components whose value depends on more than the identity profile carry their
@@ -1225,11 +1275,15 @@ function applyDisplayAgeRatingProjection(meta: any, config: any): any {
 // country is per user, so each caller projects its own copy of the rows.
 function projectRatingsInPayload(result: any, config: any, includeRatingLink: boolean): any {
   if (!Array.isArray(result?.metas) || result.metas.length === 0) return result;
+  const manifest = discoverManifestFor(config.addonIdentifier || config.userUUID);
   const metas = result.metas.map((meta: any) => {
     if (!meta || typeof meta !== 'object') return meta;
     const own = meta.app_extras && typeof meta.app_extras === 'object'
       ? { ...meta, app_extras: { ...meta.app_extras } }
       : { ...meta };
+    applyCastCountProjection(own, config);
+    if (Array.isArray(own.links)) own.links = scopeLinksToManifest(own.links, manifest);
+    if (Array.isArray(own.videos)) applyBlurThumbProjection(own, config);
     applyContentRatingProjection(own, config);
     return includeRatingLink || hasRatingLink(own) ? applyDisplayAgeRatingProjection(own, config) : own;
   });
@@ -1530,8 +1584,8 @@ async function cacheWrapCatalog(userUUID: string, catalogKey: string, method: ()
     showMetaProviderAttribution: config.showMetaProviderAttribution || false,
   };
 
-  const isMDBListWatchlistOrUpNext = idOnly.startsWith('mdblist.watchlist') || idOnly === 'mdblist.upnext' || idOnly.startsWith('mdblist.recommended.');
-  if (isMDBListCatalog && isMDBListWatchlistOrUpNext) {
+  const isMDBListAccountCatalog = idOnly.startsWith('mdblist.watchlist') || idOnly.startsWith('mdblist.favorites') || idOnly === 'mdblist.upnext' || idOnly.startsWith('mdblist.recommended.');
+  if (isMDBListCatalog && isMDBListAccountCatalog) {
     catalogConfig.apiKeys = {
       mdblist: config.apiKeys?.mdblist || process.env.MDBLIST_API_KEY || process.env.BUILT_IN_MDBLIST_API_KEY || ''
     };
@@ -1594,7 +1648,7 @@ async function cacheWrapCatalog(userUUID: string, catalogKey: string, method: ()
   // the previous one's picks being served for the rest of the catalog TTL, which
   // reads as the setting having done nothing.
   if (idOnly.startsWith('recommendations.')) {
-    const { RECOMMENDATION_EPOCH, pickOrder, voteFloor, reasonLanguage }: any = require('../utils/recommendations/provider');
+    const { RECOMMENDATION_EPOCH, pickOrder, voteFloor, showsReasons, reasonLanguage }: any = require('../utils/recommendations/provider');
     const language = reasonLanguage(config);
     catalogConfig.recommendations = {
       epoch: RECOMMENDATION_EPOCH,
@@ -1618,6 +1672,7 @@ async function cacheWrapCatalog(userUUID: string, catalogKey: string, method: ()
       // simply unset still has to notice when the default itself moves.
       order: pickOrder(config, idOnly),
       minVotes: voteFloor(config, idOnly),
+      ...(showsReasons(config) ? {} : { reasons: false }),
       ...(language ? { reasonLanguage: language } : {}),
     };
   }
@@ -1695,7 +1750,7 @@ async function cacheWrapCatalog(userUUID: string, catalogKey: string, method: ()
     }
   }
 
-  if (idOnly.startsWith('aiom.watchlist.')) {
+  if (idOnly.startsWith('aiom.watchlist.') || idOnly.startsWith('handpicked.')) {
     cacheTTL = 0;
     cachingDisabled = true;
   }
@@ -1776,6 +1831,7 @@ async function cacheWrapCatalog(userUUID: string, catalogKey: string, method: ()
       if (!error && result?.endOfList === true && Array.isArray(result.metas) && result.metas.length === 0) {
         return { type: 'EMPTY_RESULT', ttl: endTtl };
       }
+      if (!error && result?.partial === true) return { type: 'PARTIAL_LIST', ttl: Math.min(writeTTL, PARTIAL_LIST_TTL) };
       return classifyPage(result, error, cacheKey);
     },
   };
@@ -2392,6 +2448,11 @@ async function reconstructMetaFromComponentsWithConfig({ config, metaId, type = 
 
   const reconstructedMeta: any = {};
   const bd = basicComponent.data;
+
+  if (bd._metaProvider === 'kitsu' && bd.name === 'Unknown') {
+    updateCacheHealth(`meta:reconstructed:${metaId}`, 'miss', true);
+    return { errorReason: 'saved without a title' };
+  }
 
   const ordered = includeVideos ? withEpisodeOrder(config, bd._tvdbId) : config;
   if (ordered !== config) {
@@ -3052,18 +3113,26 @@ async function clearCache(key: string): Promise<number | undefined> {
   }
 }
 
-function generateAniListCatalogCacheKey(username: string, listName: string, page: number, sort: string | null = null, scope: string = ''): string {
+function generateAniListCatalogCacheKey(username: string, listName: string, page: number | 'all', sort: string | null = null, scope: string = ''): string {
   const sortSuffix = sort ? `:${sort}` : '';
   return `anilist-catalog:${username}:${listName}:page${page}${sortSuffix}${scope ? `:${scope}` : ''}`;
 }
 
-async function cacheWrapAniListCatalog(username: string, listName: string, page: number, method: () => Promise<any>, customTTL: number | null = null, options: any = {}, sort: string | null = null, scope: string = ''): Promise<any> {
+async function cacheWrapAniListCatalog(username: string, listName: string, page: number | 'all', method: () => Promise<any>, customTTL: number | null = null, options: any = {}, sort: string | null = null, scope: string = ''): Promise<any> {
   const ttl = customTTL !== null ? customTTL : ANILIST_CATALOG_TTL();
   const key = generateAniListCatalogCacheKey(username, listName, page, sort, scope) + (customTTL !== null ? `:ttl:${ttl}` : '');
 
   cacheLogger.debug(`[AniList] Cache key: ${key}, TTL: ${ttl}s`);
 
-  return cacheWrap(key, method, ttl, { sourceList: true, ...options });
+  const classify = options.resultClassifier || classifyResult;
+  const resultClassifier = (result: any, error: any, cacheKey: string | null) => {
+    const base = classify(result, error, cacheKey);
+    return error && base.type !== 'NOT_FOUND'
+      ? { type: 'TEMPORARY_ERROR', ttl: ERROR_TTL_STRATEGIES.TEMPORARY_ERROR }
+      : base;
+  };
+
+  return cacheWrap(key, method, ttl, { sourceList: true, ...options, resultClassifier });
 }
 
 export {

@@ -12,16 +12,21 @@ RUN find dist/server -type f \( -name "*.map" -o -name "*.d.ts" \) -delete && \
     find addon -type f -name "*.ts" -delete
 
 # Stage 2: Runtime image for target platform
-FROM mirror.gcr.io/library/node:26-alpine AS runner
+FROM mirror.gcr.io/library/alpine:3.25 AS runner
 WORKDIR /app
 LABEL org.opencontainers.image.licenses="AGPL-3.0-or-later AND FSL-1.1-ALv2"
-RUN apk upgrade --no-cache && apk add --no-cache ca-certificates
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates nodejs
 COPY package*.json package-lock.json* ./
-# Install production dependencies only (frontend-only UI libs were moved to devDependencies),
-# remove npm/corepack, and prune doc, test, and type definition files from production node_modules
-RUN --mount=type=cache,target=/root/.npm,sharing=locked npm ci --omit=dev --no-audit --no-fund && \
-    rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
-      /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack && \
+# Install production dependencies with temporary npm in a single layer so npm leaves zero footprint,
+# prune doc/test/type files, and strip unused better-sqlite3 source and cross-platform prebuilds
+RUN --mount=type=cache,target=/root/.npm,sharing=locked apk add --no-cache npm && \
+    npm ci --omit=dev --no-audit --no-fund && \
+    apk del --no-cache npm && \
+    rm -rf node_modules/better-sqlite3/deps node_modules/better-sqlite3/src && \
+    ARCH="$(case "$(uname -m)" in x86_64) echo x64;; aarch64) echo arm64;; esac)" && \
+    if [ -n "$ARCH" ] && [ -f "node_modules/better-sqlite3/prebuilds/linuxmusl-${ARCH}.node" ]; then \
+      find node_modules/better-sqlite3/prebuilds -type f ! -name "linuxmusl-${ARCH}.node" -delete; \
+    fi && \
     find node_modules -type f \( -name "*.md" -o -name "*.map" -o -name "*.d.ts" -o -name "*.ts" -o -name "LICENSE*" -o -name "CHANGELOG*" \) -delete && \
     find node_modules -type d \( -name "test" -o -name "tests" -o -name "__tests__" -o -name "example" -o -name "examples" -o -name "docs" \) -exec rm -rf {} + 2>/dev/null || true
 COPY --from=builder /app/addon ./addon
